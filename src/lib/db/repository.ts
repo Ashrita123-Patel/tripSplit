@@ -3,6 +3,7 @@ import type {
   CurrencyCode,
   Expense,
   ExpenseCategory,
+  InvitePreview,
   MemberRole,
   MemberStatus,
   SettlementPayment,
@@ -16,10 +17,17 @@ import type {
 } from '@/types/trip';
 import { getServerSupabaseClient } from '@/lib/supabase/server';
 import { buildSplits } from '@/lib/finance/splits';
-import { getAutoSplitMemberIds } from '@/lib/finance/eligibility';
-import { lookupCuratedCity, resolveStopCoordinates } from '@/lib/geo/stops';
+import { getAutoSplitMemberIds, isMemberEligibleForExpense } from '@/lib/finance/eligibility';
+import { resolveStopCoordinates } from '@/lib/geo/stops';
 import { createDemoSeedData, DEMO_TRIP_ID } from './demoSeed';
-import { ConflictError, ForbiddenError, NotFoundError, AppError } from './errors';
+import {
+  AppError,
+  ConflictError,
+  ForbiddenError,
+  NotFoundError,
+  ServiceUnavailableError,
+  UnauthorizedError,
+} from './errors';
 import { persistLocalDb, readLocalDb, resetDemoInLocalDb } from './localStore';
 
 const AVATAR_COLORS = [
@@ -32,6 +40,27 @@ const AVATAR_COLORS = [
   '#0D9488',
   '#EA580C',
 ];
+
+let demoSeedInFlight: Promise<TripBundle> | null = null;
+
+function throwSupabaseError(error: { code?: string; message?: string }): never {
+  const msg = error.message ?? '';
+  if (
+    error.code === 'PGRST205' ||
+    error.code === '42P01' ||
+    /could not find the table/i.test(msg) ||
+    /schema cache/i.test(msg) ||
+    /relation .* does not exist/i.test(msg)
+  ) {
+    console.error('[TripSplit DB Schema Missing]', error);
+    throw new ServiceUnavailableError(
+      'Database schema is not initialized. Please run supabase/schema.sql in your Supabase SQL Editor.',
+      'DB_NOT_INITIALIZED'
+    );
+  }
+  console.error('[TripSplit DB Error]', error);
+  throw new AppError('Database operation failed. Please try again.', 500, 'DB_ERROR');
+}
 
 function generateJoinCode(): string {
   const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -58,161 +87,7 @@ function normalizeStopsList(stops: TripStop[]): TripStop[] {
   }));
 }
 
-async function ensureSupabaseDemoExists(): Promise<void> {
-  const supabase = getServerSupabaseClient();
-  if (!supabase) return;
-
-  const { data: existing } = await supabase
-    .from('trips')
-    .select('id')
-    .eq('id', DEMO_TRIP_ID)
-    .maybeSingle();
-
-  if (existing) return;
-
-  await resetDemoInSupabase();
-}
-
-async function resetDemoInSupabase(): Promise<TripBundle> {
-  const supabase = getServerSupabaseClient();
-  if (!supabase) {
-    return resetDemoInLocalDb();
-  }
-
-  const demo = createDemoSeedData();
-  await supabase.from('trips').delete().eq('id', DEMO_TRIP_ID);
-  await supabase.from('trips').delete().eq('join_code', demo.trip.join_code);
-
-  const { error: tripErr } = await supabase.from('trips').insert({
-    id: demo.trip.id,
-    name: demo.trip.name,
-    origin: demo.trip.origin,
-    destination: demo.trip.destination,
-    start_date: demo.trip.start_date,
-    end_date: demo.trip.end_date,
-    base_currency: demo.trip.base_currency,
-    join_code: demo.trip.join_code,
-    status: demo.trip.status,
-    is_demo: true,
-    version: 1,
-  });
-  if (tripErr) throw new AppError(`Failed to seed demo trip: ${tripErr.message}`, 500);
-
-  const { error: memErr } = await supabase.from('trip_members').insert(
-    demo.members.map((m) => ({
-      id: m.id,
-      trip_id: m.trip_id,
-      display_name: m.display_name,
-      role: m.role,
-      status: m.status,
-      joined_at: m.joined_at,
-      left_at: m.left_at,
-      avatar_color: m.avatar_color,
-      version: 1,
-    }))
-  );
-  if (memErr) throw new AppError(`Failed to seed demo members: ${memErr.message}`, 500);
-
-  const { error: stopErr } = await supabase.from('trip_stops').insert(
-    demo.stops.map((s) => ({
-      id: s.id,
-      trip_id: s.trip_id,
-      order_index: s.order_index,
-      name: s.name,
-      stop_type: s.stop_type,
-      travel_mode_from_prev: s.travel_mode_from_prev,
-      arrival_at: s.arrival_at,
-      departure_at: s.departure_at,
-      duration_minutes: s.duration_minutes,
-      notes: s.notes,
-      lat: s.lat,
-      lng: s.lng,
-      version: 1,
-    }))
-  );
-  if (stopErr) throw new AppError(`Failed to seed demo stops: ${stopErr.message}`, 500);
-
-  for (const exp of demo.expenses) {
-    const { error: expErr } = await supabase.from('expenses').insert({
-      id: exp.id,
-      trip_id: exp.trip_id,
-      title: exp.title,
-      amount_minor: exp.amount_minor,
-      category: exp.category,
-      expense_at: exp.expense_at,
-      paid_by_member_id: exp.paid_by_member_id,
-      split_type: exp.split_type,
-      is_fixed_upfront: exp.is_fixed_upfront,
-      admin_override_eligibility: exp.admin_override_eligibility,
-      notes: exp.notes,
-      created_by_member_id: exp.created_by_member_id,
-      version: 1,
-    });
-    if (expErr) throw new AppError(`Failed to seed demo expense: ${expErr.message}`, 500);
-
-    const { error: splitErr } = await supabase.from('expense_splits').insert(
-      exp.splits.map((sp) => ({
-        id: sp.id,
-        expense_id: sp.expense_id,
-        member_id: sp.member_id,
-        share_minor: sp.share_minor,
-        is_explicit_override: sp.is_explicit_override,
-      }))
-    );
-    if (splitErr) throw new AppError(`Failed to seed demo splits: ${splitErr.message}`, 500);
-  }
-
-  return {
-    ...demo,
-    storage_mode: 'supabase',
-  };
-}
-
-export async function listTrips(): Promise<{ trips: Trip[]; storage_mode: 'supabase' | 'local' }> {
-  const supabase = getServerSupabaseClient();
-  if (!supabase) {
-    const db = readLocalDb();
-    return {
-      trips: [...db.trips].sort((a, b) => (a.is_demo === b.is_demo ? b.created_at.localeCompare(a.created_at) : a.is_demo ? -1 : 1)),
-      storage_mode: 'local',
-    };
-  }
-
-  await ensureSupabaseDemoExists();
-  const { data, error } = await supabase
-    .from('trips')
-    .select('*')
-    .order('is_demo', { ascending: false })
-    .order('created_at', { ascending: false });
-
-  if (error) throw new AppError(error.message, 500);
-  return { trips: (data ?? []) as Trip[], storage_mode: 'supabase' };
-}
-
-export async function getTripByJoinCode(joinCode: string): Promise<TripBundle> {
-  const normalized = joinCode.trim().toUpperCase();
-  const supabase = getServerSupabaseClient();
-
-  if (!supabase) {
-    const db = readLocalDb();
-    const trip = db.trips.find((t) => t.join_code.toUpperCase() === normalized);
-    if (!trip) throw new NotFoundError(`No trip found with code "${normalized}"`);
-    return getTripBundle(trip.id);
-  }
-
-  await ensureSupabaseDemoExists();
-  const { data: trip, error } = await supabase
-    .from('trips')
-    .select('*')
-    .ilike('join_code', normalized)
-    .maybeSingle();
-
-  if (error) throw new AppError(error.message, 500);
-  if (!trip) throw new NotFoundError(`No trip found with code "${normalized}"`);
-  return getTripBundle((trip as Trip).id);
-}
-
-export async function getTripBundle(tripId: string): Promise<TripBundle> {
+async function fetchTripBundleUnchecked(tripId: string): Promise<TripBundle> {
   const supabase = getServerSupabaseClient();
   if (!supabase) {
     const db = readLocalDb();
@@ -232,35 +107,43 @@ export async function getTripBundle(tripId: string): Promise<TripBundle> {
     };
   }
 
-  if (tripId === DEMO_TRIP_ID) {
-    await ensureSupabaseDemoExists();
-  }
-
   const [tripRes, membersRes, stopsRes, expensesRes, paymentsRes] = await Promise.all([
     supabase.from('trips').select('*').eq('id', tripId).maybeSingle(),
-    supabase.from('trip_members').select('*').eq('trip_id', tripId).order('joined_at', { ascending: true }),
-    supabase.from('trip_stops').select('*').eq('trip_id', tripId).order('order_index', { ascending: true }),
-    supabase.from('expenses').select('*').eq('trip_id', tripId).order('expense_at', { ascending: false }),
+    supabase
+      .from('trip_members')
+      .select('*')
+      .eq('trip_id', tripId)
+      .order('joined_at', { ascending: true }),
+    supabase
+      .from('trip_stops')
+      .select('*')
+      .eq('trip_id', tripId)
+      .order('order_index', { ascending: true }),
+    supabase
+      .from('expenses')
+      .select('*')
+      .eq('trip_id', tripId)
+      .order('expense_at', { ascending: false }),
     supabase.from('settlement_payments').select('*').eq('trip_id', tripId),
   ]);
 
-  if (tripRes.error) throw new AppError(tripRes.error.message, 500);
+  if (tripRes.error) throwSupabaseError(tripRes.error);
   if (!tripRes.data) throw new NotFoundError('Trip not found');
-  if (membersRes.error) throw new AppError(membersRes.error.message, 500);
-  if (stopsRes.error) throw new AppError(stopsRes.error.message, 500);
-  if (expensesRes.error) throw new AppError(expensesRes.error.message, 500);
-  if (paymentsRes.error) throw new AppError(paymentsRes.error.message, 500);
+  if (membersRes.error) throwSupabaseError(membersRes.error);
+  if (stopsRes.error) throwSupabaseError(stopsRes.error);
+  if (expensesRes.error) throwSupabaseError(expensesRes.error);
+  if (paymentsRes.error) throwSupabaseError(paymentsRes.error);
 
   const rawExpenses = (expensesRes.data ?? []) as Array<Omit<Expense, 'splits'>>;
   const expenseIds = rawExpenses.map((e) => e.id);
-  let splitsByExpense = new Map<string, Expense['splits']>();
+  const splitsByExpense = new Map<string, Expense['splits']>();
 
   if (expenseIds.length > 0) {
     const { data: splitsData, error: splitsErr } = await supabase
       .from('expense_splits')
       .select('*')
       .in('expense_id', expenseIds);
-    if (splitsErr) throw new AppError(splitsErr.message, 500);
+    if (splitsErr) throwSupabaseError(splitsErr);
 
     for (const sp of splitsData ?? []) {
       const list = splitsByExpense.get(sp.expense_id) ?? [];
@@ -289,6 +172,323 @@ export async function getTripBundle(tripId: string): Promise<TripBundle> {
     })),
     storage_mode: 'supabase',
   };
+}
+
+async function resetDemoInSupabase(): Promise<TripBundle> {
+  const supabase = getServerSupabaseClient();
+  if (!supabase) {
+    return resetDemoInLocalDb();
+  }
+
+  if (demoSeedInFlight) {
+    return demoSeedInFlight;
+  }
+
+  demoSeedInFlight = (async () => {
+    const demo = createDemoSeedData();
+
+    // Verify table exists cleanly before attempting delete/insert
+    const { error: probeErr } = await supabase.from('trips').select('id').limit(1);
+    if (probeErr) throwSupabaseError(probeErr);
+
+    // Only delete the demo trip itself (is_demo = true), never touch real user trips
+    const { error: delByIdErr } = await supabase
+      .from('trips')
+      .delete()
+      .eq('id', DEMO_TRIP_ID)
+      .eq('is_demo', true);
+    if (delByIdErr) throwSupabaseError(delByIdErr);
+
+    const { error: delByCodeErr } = await supabase
+      .from('trips')
+      .delete()
+      .eq('join_code', demo.trip.join_code)
+      .eq('is_demo', true);
+    if (delByCodeErr) throwSupabaseError(delByCodeErr);
+
+    const { error: tripErr } = await supabase.from('trips').upsert(
+      {
+        id: demo.trip.id,
+        name: demo.trip.name,
+        origin: demo.trip.origin,
+        destination: demo.trip.destination,
+        start_date: demo.trip.start_date,
+        end_date: demo.trip.end_date,
+        base_currency: demo.trip.base_currency,
+        join_code: demo.trip.join_code,
+        status: demo.trip.status,
+        is_demo: true,
+        version: 1,
+      },
+      { onConflict: 'id' }
+    );
+    if (tripErr) throwSupabaseError(tripErr);
+
+    const { error: memErr } = await supabase.from('trip_members').upsert(
+      demo.members.map((m) => ({
+        id: m.id,
+        trip_id: m.trip_id,
+        display_name: m.display_name,
+        role: m.role,
+        status: m.status,
+        joined_at: m.joined_at,
+        left_at: m.left_at,
+        avatar_color: m.avatar_color,
+        version: 1,
+      })),
+      { onConflict: 'id' }
+    );
+    if (memErr) throwSupabaseError(memErr);
+
+    const { error: stopErr } = await supabase.from('trip_stops').upsert(
+      demo.stops.map((s) => ({
+        id: s.id,
+        trip_id: s.trip_id,
+        order_index: s.order_index,
+        name: s.name,
+        stop_type: s.stop_type,
+        travel_mode_from_prev: s.travel_mode_from_prev,
+        arrival_at: s.arrival_at,
+        departure_at: s.departure_at,
+        duration_minutes: s.duration_minutes,
+        notes: s.notes,
+        lat: s.lat,
+        lng: s.lng,
+        version: 1,
+      })),
+      { onConflict: 'id' }
+    );
+    if (stopErr) throwSupabaseError(stopErr);
+
+    for (const exp of demo.expenses) {
+      const { error: expErr } = await supabase.from('expenses').upsert(
+        {
+          id: exp.id,
+          trip_id: exp.trip_id,
+          title: exp.title,
+          amount_minor: exp.amount_minor,
+          category: exp.category,
+          expense_at: exp.expense_at,
+          paid_by_member_id: exp.paid_by_member_id,
+          split_type: exp.split_type,
+          is_fixed_upfront: exp.is_fixed_upfront,
+          admin_override_eligibility: exp.admin_override_eligibility,
+          notes: exp.notes,
+          created_by_member_id: exp.created_by_member_id,
+          version: 1,
+        },
+        { onConflict: 'id' }
+      );
+      if (expErr) throwSupabaseError(expErr);
+
+      const { error: splitErr } = await supabase.from('expense_splits').upsert(
+        exp.splits.map((sp) => ({
+          id: sp.id,
+          expense_id: sp.expense_id,
+          member_id: sp.member_id,
+          share_minor: sp.share_minor,
+          is_explicit_override: sp.is_explicit_override,
+        })),
+        { onConflict: 'id' }
+      );
+      if (splitErr) throwSupabaseError(splitErr);
+    }
+
+    return {
+      ...demo,
+      storage_mode: 'supabase',
+    };
+  })();
+
+  try {
+    return await demoSeedInFlight;
+  } finally {
+    demoSeedInFlight = null;
+  }
+}
+
+export async function checkSupabaseHealth(): Promise<{
+  storage_mode: 'supabase' | 'local';
+  db_ready: boolean;
+}> {
+  const supabase = getServerSupabaseClient();
+  if (!supabase) {
+    return { storage_mode: 'local', db_ready: true };
+  }
+  const { error } = await supabase.from('trips').select('id').limit(1);
+  if (error) throwSupabaseError(error);
+  return { storage_mode: 'supabase', db_ready: true };
+}
+
+export async function listTrips(
+  memberships: Record<string, string>
+): Promise<{ trips: Trip[]; storage_mode: 'supabase' | 'local' }> {
+  const candidateTripIds = Object.keys(memberships);
+  const supabase = getServerSupabaseClient();
+
+  if (!supabase) {
+    const db = readLocalDb();
+    const verifiedTripIds = new Set(
+      db.members
+        .filter((m) => memberships[m.trip_id] === m.id)
+        .map((m) => m.trip_id)
+    );
+    const visible = db.trips.filter(
+      (t) => t.is_demo || verifiedTripIds.has(t.id)
+    );
+    return {
+      trips: [...visible].sort((a, b) =>
+        a.is_demo === b.is_demo ? b.created_at.localeCompare(a.created_at) : a.is_demo ? -1 : 1
+      ),
+      storage_mode: 'local',
+    };
+  }
+
+  let verifiedTripIds: string[] = [];
+  if (candidateTripIds.length > 0) {
+    const candidateMemberIds = Array.from(new Set(Object.values(memberships)));
+    const { data: memberRows, error: mErr } = await supabase
+      .from('trip_members')
+      .select('id, trip_id')
+      .in('trip_id', candidateTripIds)
+      .in('id', candidateMemberIds);
+    if (mErr) throwSupabaseError(mErr);
+    verifiedTripIds = Array.from(
+      new Set(
+        (memberRows ?? [])
+          .filter((row) => memberships[row.trip_id] === row.id)
+          .map((row) => row.trip_id)
+      )
+    );
+  }
+
+  let query = supabase.from('trips').select('*');
+  if (verifiedTripIds.length > 0) {
+    query = query.or(`is_demo.eq.true,id.in.(${verifiedTripIds.join(',')})`);
+  } else {
+    query = query.eq('is_demo', true);
+  }
+
+  const { data, error } = await query
+    .order('is_demo', { ascending: false })
+    .order('created_at', { ascending: false });
+
+  if (error) throwSupabaseError(error);
+  return { trips: (data ?? []) as Trip[], storage_mode: 'supabase' };
+}
+
+export async function getInvitePreviewByJoinCode(
+  joinCode: string,
+  sessionMemberId?: string | null
+): Promise<InvitePreview> {
+  const normalized = joinCode.trim().toUpperCase();
+  const supabase = getServerSupabaseClient();
+
+  let trip: Trip | undefined;
+  if (!supabase) {
+    const db = readLocalDb();
+    trip = db.trips.find((t) => t.join_code.toUpperCase() === normalized);
+  } else {
+    const { data, error } = await supabase
+      .from('trips')
+      .select('*')
+      .ilike('join_code', normalized)
+      .maybeSingle();
+    if (error) throwSupabaseError(error);
+    trip = (data as Trip | null) ?? undefined;
+  }
+
+  if (!trip) {
+    throw new NotFoundError(`No trip found with code "${normalized}"`);
+  }
+
+  const bundle = await fetchTripBundleUnchecked(trip.id);
+  const currentMember = sessionMemberId
+    ? bundle.members.find((m) => m.id === sessionMemberId) ?? null
+    : null;
+
+  return {
+    trip: {
+      id: bundle.trip.id,
+      name: bundle.trip.name,
+      origin: bundle.trip.origin,
+      destination: bundle.trip.destination,
+      start_date: bundle.trip.start_date,
+      end_date: bundle.trip.end_date,
+      base_currency: bundle.trip.base_currency,
+      join_code: bundle.trip.join_code,
+      status: bundle.trip.status,
+      is_demo: bundle.trip.is_demo,
+    },
+    stop_names: bundle.stops.map((s) => s.name),
+    member_count: bundle.members.length,
+    current_member: currentMember,
+    ...(bundle.trip.is_demo ? { demo_members: bundle.members } : {}),
+  };
+}
+
+export async function getAuthorizedTripBundle(
+  tripId: string,
+  actorMemberId?: string | null
+): Promise<{ bundle: TripBundle; demoDefaultMemberId?: string }> {
+  const bundle = await fetchTripBundleUnchecked(tripId);
+
+  if (bundle.trip.is_demo && bundle.trip.id === DEMO_TRIP_ID) {
+    const matched = actorMemberId
+      ? bundle.members.find((m) => m.id === actorMemberId)
+      : undefined;
+    const fallbackAdmin =
+      matched ?? bundle.members.find((m) => m.role === 'admin') ?? bundle.members[0];
+    return {
+      bundle: {
+        ...bundle,
+        current_member_id: fallbackAdmin?.id ?? null,
+      },
+      demoDefaultMemberId: !matched ? fallbackAdmin?.id : undefined,
+    };
+  }
+
+  if (!actorMemberId) {
+    throw new UnauthorizedError('Please join this trip to view its details.');
+  }
+
+  const member = bundle.members.find((m) => m.id === actorMemberId);
+  if (!member) {
+    throw new ForbiddenError('You do not have access to this trip.');
+  }
+
+  return {
+    bundle: {
+      ...bundle,
+      current_member_id: member.id,
+    },
+  };
+}
+
+export async function assertTripMember(
+  tripId: string,
+  actorMemberId?: string | null
+): Promise<TripMember> {
+  if (!actorMemberId) {
+    throw new UnauthorizedError('Valid trip membership session required.');
+  }
+  const bundle = await fetchTripBundleUnchecked(tripId);
+  const member = bundle.members.find((m) => m.id === actorMemberId);
+  if (!member) {
+    throw new ForbiddenError('You are not a member of this trip.');
+  }
+  return member;
+}
+
+export async function assertAdminMember(
+  tripId: string,
+  actorMemberId?: string | null
+): Promise<TripMember> {
+  const member = await assertTripMember(tripId, actorMemberId);
+  if (member.role !== 'admin' || member.status !== 'active') {
+    throw new ForbiddenError('Only an active Trip Admin can perform this action.');
+  }
+  return member;
 }
 
 export async function createTrip(input: {
@@ -384,7 +584,10 @@ export async function createTrip(input: {
     db.stops.push(...stops);
     persistLocalDb(db);
     return {
-      bundle: await getTripBundle(tripId),
+      bundle: {
+        ...(await fetchTripBundleUnchecked(tripId)),
+        current_member_id: creatorMember.id,
+      },
       creator_member: creatorMember,
     };
   }
@@ -402,7 +605,7 @@ export async function createTrip(input: {
     is_demo: false,
     version: 1,
   });
-  if (tErr) throw new AppError(tErr.message, 500);
+  if (tErr) throwSupabaseError(tErr);
 
   const { error: mErr } = await supabase.from('trip_members').insert({
     id: creatorMember.id,
@@ -415,7 +618,10 @@ export async function createTrip(input: {
     avatar_color: creatorMember.avatar_color,
     version: 1,
   });
-  if (mErr) throw new AppError(mErr.message, 500);
+  if (mErr) {
+    await supabase.from('trips').delete().eq('id', trip.id);
+    throwSupabaseError(mErr);
+  }
 
   const { error: sErr } = await supabase.from('trip_stops').insert(
     stops.map((s) => ({
@@ -434,24 +640,18 @@ export async function createTrip(input: {
       version: 1,
     }))
   );
-  if (sErr) throw new AppError(sErr.message, 500);
+  if (sErr) {
+    await supabase.from('trips').delete().eq('id', trip.id);
+    throwSupabaseError(sErr);
+  }
 
   return {
-    bundle: await getTripBundle(tripId),
+    bundle: {
+      ...(await fetchTripBundleUnchecked(tripId)),
+      current_member_id: creatorMember.id,
+    },
     creator_member: creatorMember,
   };
-}
-
-async function assertAdminMember(tripId: string, actorMemberId?: string | null): Promise<TripMember> {
-  if (!actorMemberId) {
-    throw new ForbiddenError('Select or sign in as a Trip Admin to perform this action.');
-  }
-  const bundle = await getTripBundle(tripId);
-  const member = bundle.members.find((m) => m.id === actorMemberId);
-  if (!member || member.role !== 'admin') {
-    throw new ForbiddenError('Only a Trip Admin can perform this action.');
-  }
-  return member;
 }
 
 export async function updateTrip(
@@ -466,9 +666,7 @@ export async function updateTrip(
     actor_member_id?: string | null;
   }
 ): Promise<Trip> {
-  if (input.status !== undefined || input.base_currency !== undefined || input.name !== undefined) {
-    await assertAdminMember(tripId, input.actor_member_id);
-  }
+  await assertAdminMember(tripId, input.actor_member_id);
 
   const now = new Date().toISOString();
   const supabase = getServerSupabaseClient();
@@ -483,13 +681,19 @@ export async function updateTrip(
       throw new ConflictError('Trip settings were updated by another member.');
     }
 
+    const nextStart = input.start_date ?? current.start_date;
+    const nextEnd = input.end_date ?? current.end_date;
+    if (nextEnd < nextStart) {
+      throw new AppError('End date cannot be earlier than start date', 400, 'VALIDATION_ERROR');
+    }
+
     const updated: Trip = {
       ...current,
       name: input.name?.trim() ?? current.name,
       status: input.status ?? current.status,
       base_currency: input.base_currency ?? current.base_currency,
-      start_date: input.start_date ?? current.start_date,
-      end_date: input.end_date ?? current.end_date,
+      start_date: nextStart,
+      end_date: nextEnd,
       version: current.version + 1,
       updated_at: now,
     };
@@ -503,11 +707,17 @@ export async function updateTrip(
     .select('*')
     .eq('id', tripId)
     .maybeSingle();
-  if (fetchErr) throw new AppError(fetchErr.message, 500);
+  if (fetchErr) throwSupabaseError(fetchErr);
   if (!current) throw new NotFoundError('Trip not found');
 
   if (input.expected_version !== undefined && current.version !== input.expected_version) {
     throw new ConflictError('Trip settings were updated by another member.');
+  }
+
+  const nextStart = input.start_date ?? current.start_date;
+  const nextEnd = input.end_date ?? current.end_date;
+  if (nextEnd < nextStart) {
+    throw new AppError('End date cannot be earlier than start date', 400, 'VALIDATION_ERROR');
   }
 
   const { data: updated, error: updErr } = await supabase
@@ -516,8 +726,8 @@ export async function updateTrip(
       name: input.name?.trim() ?? current.name,
       status: input.status ?? current.status,
       base_currency: input.base_currency ?? current.base_currency,
-      start_date: input.start_date ?? current.start_date,
-      end_date: input.end_date ?? current.end_date,
+      start_date: nextStart,
+      end_date: nextEnd,
       version: current.version + 1,
       updated_at: now,
     })
@@ -526,7 +736,7 @@ export async function updateTrip(
     .select('*')
     .maybeSingle();
 
-  if (updErr) throw new AppError(updErr.message, 500);
+  if (updErr) throwSupabaseError(updErr);
   if (!updated) throw new ConflictError('Concurrent update detected on trip.');
   return updated as Trip;
 }
@@ -539,30 +749,64 @@ export async function resetDemoTrip(): Promise<TripBundle> {
   return resetDemoInSupabase();
 }
 
+export async function switchDemoMember(
+  tripId: string,
+  memberId: string
+): Promise<TripMember> {
+  if (tripId !== DEMO_TRIP_ID) {
+    throw new ForbiddenError('Persona switching is only allowed on the demo trip.');
+  }
+  const bundle = await fetchTripBundleUnchecked(tripId);
+  if (!bundle.trip.is_demo) {
+    throw new ForbiddenError('Persona switching is only allowed on the demo trip.');
+  }
+  const target = bundle.members.find((m) => m.id === memberId);
+  if (!target) {
+    throw new NotFoundError('Demo member not found.');
+  }
+  return target;
+}
+
+/**
+ * Public join endpoint:
+ * - Always assigns `role: 'member'`.
+ * - Never allows claiming another member's identity by typing their display name.
+ */
 export async function joinTrip(
   tripId: string,
   input: {
     display_name: string;
     joined_at?: string;
-    role?: MemberRole;
-  }
+  },
+  existingSessionMemberId?: string | null
 ): Promise<TripMember> {
-  const bundle = await getTripBundle(tripId);
+  const bundle = await fetchTripBundleUnchecked(tripId);
+  if (bundle.trip.status === 'closed') {
+    throw new AppError('This trip is closed and no longer accepts new members.', 400, 'TRIP_CLOSED');
+  }
+
   const name = input.display_name.trim();
-  if (!name) throw new AppError('Display name is required', 400);
+  if (!name) throw new AppError('Display name is required', 400, 'VALIDATION_ERROR');
 
   const existingSameName = bundle.members.find(
     (m) => m.display_name.toLowerCase() === name.toLowerCase()
   );
   if (existingSameName) {
-    return existingSameName;
+    if (existingSessionMemberId && existingSessionMemberId === existingSameName.id) {
+      return existingSameName;
+    }
+    throw new AppError(
+      `A member named "${existingSameName.display_name}" is already in this trip. Please enter a unique name.`,
+      409,
+      'DUPLICATE_MEMBER_NAME'
+    );
   }
 
   const member: TripMember = {
     id: crypto.randomUUID(),
     trip_id: tripId,
     display_name: name,
-    role: input.role ?? 'member',
+    role: 'member',
     status: 'active',
     joined_at: input.joined_at ?? new Date().toISOString(),
     left_at: null,
@@ -585,7 +829,7 @@ export async function joinTrip(
       id: member.id,
       trip_id: member.trip_id,
       display_name: member.display_name,
-      role: member.role,
+      role: 'member',
       status: member.status,
       joined_at: member.joined_at,
       left_at: null,
@@ -595,7 +839,7 @@ export async function joinTrip(
     .select('*')
     .single();
 
-  if (error) throw new AppError(error.message, 500);
+  if (error) throwSupabaseError(error);
   return data as TripMember;
 }
 
@@ -612,24 +856,42 @@ export async function updateMember(
 ): Promise<TripMember> {
   await assertAdminMember(tripId, input.actor_member_id);
 
+  const bundle = await fetchTripBundleUnchecked(tripId);
+  if (bundle.trip.status === 'closed') {
+    throw new AppError('Reopen the trip before modifying member roles or status.', 400, 'TRIP_CLOSED');
+  }
+
+  const current = bundle.members.find((m) => m.id === memberId);
+  if (!current) throw new NotFoundError('Member not found');
+
+  const nextRole = input.role ?? current.role;
+  const nextStatus = input.status ?? current.status;
+
+  if (current.role === 'admin' && (nextRole !== 'admin' || nextStatus !== 'active')) {
+    const remainingActiveAdmins = bundle.members.filter(
+      (m) => m.id !== memberId && m.role === 'admin' && m.status === 'active'
+    );
+    if (remainingActiveAdmins.length === 0) {
+      throw new AppError('Trip must have at least one active Admin.', 400, 'LAST_ADMIN_REQUIRED');
+    }
+  }
+
+  const nextLeftAt =
+    nextStatus === 'left'
+      ? input.left_at ?? current.left_at ?? new Date().toISOString()
+      : nextStatus === 'active'
+        ? null
+        : current.left_at;
+
   const supabase = getServerSupabaseClient();
   if (!supabase) {
     const db = readLocalDb();
     const idx = db.members.findIndex((m) => m.id === memberId && m.trip_id === tripId);
     if (idx === -1) throw new NotFoundError('Member not found');
-    const current = db.members[idx];
-
-    const nextStatus = input.status ?? current.status;
-    const nextLeftAt =
-      nextStatus === 'left'
-        ? input.left_at ?? current.left_at ?? new Date().toISOString()
-        : nextStatus === 'active'
-          ? null
-          : current.left_at;
 
     const updated: TripMember = {
       ...current,
-      role: input.role ?? current.role,
+      role: nextRole,
       status: nextStatus,
       joined_at: input.joined_at ?? current.joined_at,
       left_at: nextLeftAt,
@@ -640,27 +902,10 @@ export async function updateMember(
     return updated;
   }
 
-  const { data: current, error: fErr } = await supabase
-    .from('trip_members')
-    .select('*')
-    .eq('id', memberId)
-    .eq('trip_id', tripId)
-    .maybeSingle();
-  if (fErr) throw new AppError(fErr.message, 500);
-  if (!current) throw new NotFoundError('Member not found');
-
-  const nextStatus = input.status ?? current.status;
-  const nextLeftAt =
-    nextStatus === 'left'
-      ? input.left_at ?? current.left_at ?? new Date().toISOString()
-      : nextStatus === 'active'
-        ? null
-        : current.left_at;
-
   const { data: updated, error: uErr } = await supabase
     .from('trip_members')
     .update({
-      role: input.role ?? current.role,
+      role: nextRole,
       status: nextStatus,
       joined_at: input.joined_at ?? current.joined_at,
       left_at: nextLeftAt,
@@ -671,7 +916,7 @@ export async function updateMember(
     .select('*')
     .single();
 
-  if (uErr) throw new AppError(uErr.message, 500);
+  if (uErr) throwSupabaseError(uErr);
   return updated as TripMember;
 }
 
@@ -687,8 +932,15 @@ export async function insertStop(
     notes?: string;
     lat?: number | null;
     lng?: number | null;
+    actor_member_id?: string | null;
   }
 ): Promise<TripStop[]> {
+  await assertTripMember(tripId, input.actor_member_id);
+  const currentBundle = await fetchTripBundleUnchecked(tripId);
+  if (currentBundle.trip.status === 'closed') {
+    throw new AppError('Reopen the trip before modifying route stops.', 400, 'TRIP_CLOSED');
+  }
+
   const geo =
     input.lat != null && input.lng != null
       ? { lat: input.lat, lng: input.lng }
@@ -742,8 +994,8 @@ export async function insertStop(
     p_lng: geo?.lng ?? null,
   });
 
-  if (error) throw new AppError(error.message, 500);
-  const bundle = await getTripBundle(tripId);
+  if (error) throwSupabaseError(error);
+  const bundle = await fetchTripBundleUnchecked(tripId);
   return bundle.stops;
 }
 
@@ -758,8 +1010,15 @@ export async function updateStop(
     duration_minutes?: number | null;
     notes?: string;
     expected_version?: number;
+    actor_member_id?: string | null;
   }
 ): Promise<TripStop> {
+  await assertTripMember(tripId, input.actor_member_id);
+  const currentBundle = await fetchTripBundleUnchecked(tripId);
+  if (currentBundle.trip.status === 'closed') {
+    throw new AppError('Reopen the trip before modifying route stops.', 400, 'TRIP_CLOSED');
+  }
+
   const now = new Date().toISOString();
   const geo = input.name ? await resolveStopCoordinates(input.name) : null;
   const supabase = getServerSupabaseClient();
@@ -804,7 +1063,7 @@ export async function updateStop(
     .eq('id', stopId)
     .eq('trip_id', tripId)
     .maybeSingle();
-  if (fErr) throw new AppError(fErr.message, 500);
+  if (fErr) throwSupabaseError(fErr);
   if (!current) throw new NotFoundError('Stop not found');
 
   if (input.expected_version !== undefined && current.version !== input.expected_version) {
@@ -832,16 +1091,36 @@ export async function updateStop(
       updated_at: now,
     })
     .eq('id', stopId)
+    .eq('trip_id', tripId)
     .eq('version', current.version)
     .select('*')
     .maybeSingle();
 
-  if (uErr) throw new AppError(uErr.message, 500);
+  if (uErr) throwSupabaseError(uErr);
   if (!updated) throw new ConflictError('Concurrent update detected on stop.');
   return updated as TripStop;
 }
 
-export async function reorderStops(tripId: string, orderedIds: string[]): Promise<TripStop[]> {
+export async function reorderStops(
+  tripId: string,
+  orderedIds: string[],
+  actorMemberId?: string | null
+): Promise<TripStop[]> {
+  await assertTripMember(tripId, actorMemberId);
+  const currentBundle = await fetchTripBundleUnchecked(tripId);
+  if (currentBundle.trip.status === 'closed') {
+    throw new AppError('Reopen the trip before modifying route stops.', 400, 'TRIP_CLOSED');
+  }
+
+  const tripStopIds = new Set(currentBundle.stops.map((s) => s.id));
+  const uniqueOrdered = Array.from(new Set(orderedIds));
+  if (
+    uniqueOrdered.length !== tripStopIds.size ||
+    !uniqueOrdered.every((id) => tripStopIds.has(id))
+  ) {
+    throw new AppError('Invalid stop list for reordering.', 400, 'VALIDATION_ERROR');
+  }
+
   const supabase = getServerSupabaseClient();
   if (!supabase) {
     const db = readLocalDb();
@@ -850,15 +1129,9 @@ export async function reorderStops(tripId: string, orderedIds: string[]): Promis
     const byId = new Map(tripStops.map((s) => [s.id, s]));
 
     const reordered: TripStop[] = [];
-    for (const id of orderedIds) {
+    for (const id of uniqueOrdered) {
       const s = byId.get(id);
       if (s) reordered.push({ ...s, order_index: reordered.length, version: s.version + 1 });
-    }
-    // Append any stops created concurrently that weren't in the client's array
-    for (const s of tripStops) {
-      if (!orderedIds.includes(s.id)) {
-        reordered.push({ ...s, order_index: reordered.length });
-      }
     }
 
     const normalized = normalizeStopsList(reordered);
@@ -869,14 +1142,30 @@ export async function reorderStops(tripId: string, orderedIds: string[]): Promis
 
   const { error } = await supabase.rpc('reorder_trip_stops', {
     p_trip_id: tripId,
-    p_ordered_ids: orderedIds,
+    p_ordered_ids: uniqueOrdered,
   });
-  if (error) throw new AppError(error.message, 500);
-  const bundle = await getTripBundle(tripId);
+  if (error) throwSupabaseError(error);
+  const bundle = await fetchTripBundleUnchecked(tripId);
   return bundle.stops;
 }
 
-export async function deleteStop(tripId: string, stopId: string): Promise<TripStop[]> {
+export async function deleteStop(
+  tripId: string,
+  stopId: string,
+  actorMemberId?: string | null
+): Promise<TripStop[]> {
+  await assertTripMember(tripId, actorMemberId);
+  const currentBundle = await fetchTripBundleUnchecked(tripId);
+  if (currentBundle.trip.status === 'closed') {
+    throw new AppError('Reopen the trip before modifying route stops.', 400, 'TRIP_CLOSED');
+  }
+  if (!currentBundle.stops.some((s) => s.id === stopId)) {
+    throw new NotFoundError('Stop not found');
+  }
+  if (currentBundle.stops.length <= 2) {
+    throw new AppError('A route must have at least an origin and a destination.', 400);
+  }
+
   const supabase = getServerSupabaseClient();
   if (!supabase) {
     const db = readLocalDb();
@@ -884,31 +1173,23 @@ export async function deleteStop(tripId: string, stopId: string): Promise<TripSt
       .filter((s) => s.trip_id === tripId && s.id !== stopId)
       .sort((a, b) => a.order_index - b.order_index)
       .map((s, idx) => ({ ...s, order_index: idx }));
-    if (remaining.length < 2) {
-      throw new AppError('A route must have at least an origin and a destination.', 400);
-    }
     const normalized = normalizeStopsList(remaining);
     db.stops = [...db.stops.filter((s) => s.trip_id !== tripId), ...normalized];
     persistLocalDb(db);
     return normalized;
   }
 
-  const currentBundle = await getTripBundle(tripId);
-  if (currentBundle.stops.length <= 2) {
-    throw new AppError('A route must have at least an origin and a destination.', 400);
-  }
-
   const { error } = await supabase.rpc('delete_trip_stop', {
     p_trip_id: tripId,
     p_stop_id: stopId,
   });
-  if (error) throw new AppError(error.message, 500);
-  const bundle = await getTripBundle(tripId);
+  if (error) throwSupabaseError(error);
+  const bundle = await fetchTripBundleUnchecked(tripId);
   return bundle.stops;
 }
 
 async function resolveEqualParticipantIds(
-  tripId: string,
+  members: TripMember[],
   participantIds: string[] | undefined,
   expenseAt: string,
   paidByMemberId: string
@@ -916,8 +1197,60 @@ async function resolveEqualParticipantIds(
   if (participantIds && participantIds.length > 0) {
     return participantIds;
   }
-  const bundle = await getTripBundle(tripId);
-  return getAutoSplitMemberIds(bundle.members, expenseAt, paidByMemberId);
+  return getAutoSplitMemberIds(members, expenseAt, paidByMemberId);
+}
+
+function validateExpenseParticipantsAndEligibility(params: {
+  members: TripMember[];
+  actor: TripMember;
+  paidByMemberId: string;
+  expenseAt: string;
+  splitType: SplitType;
+  participantIds?: string[];
+  exactShares?: Array<{ member_id: string; share_minor: number; is_explicit_override?: boolean }>;
+  overrideMemberIds?: string[];
+}): { overrideSet: Set<string>; hasOverride: boolean } {
+  const membersById = new Map(params.members.map((m) => [m.id, m]));
+  if (!membersById.has(params.paidByMemberId)) {
+    throw new AppError('Payer must be a member of this trip.', 400, 'INVALID_MEMBER');
+  }
+
+  const targetIds =
+    params.splitType === 'equal'
+      ? params.participantIds ?? []
+      : (params.exactShares ?? []).map((s) => s.member_id);
+
+  const computedOverrideSet = new Set<string>(params.overrideMemberIds ?? []);
+
+  for (const memberId of targetIds) {
+    const member = membersById.get(memberId);
+    if (!member) {
+      throw new AppError('All split participants must belong to this trip.', 400, 'INVALID_MEMBER');
+    }
+    const elig = isMemberEligibleForExpense(member, params.expenseAt);
+    if (!elig.eligible) {
+      if (params.actor.role !== 'admin') {
+        throw new ForbiddenError(
+          'Only a Trip Admin can override late-joiner or early-leaver eligibility.'
+        );
+      }
+      computedOverrideSet.add(memberId);
+    }
+  }
+
+  for (const oid of computedOverrideSet) {
+    if (!membersById.has(oid)) {
+      throw new AppError('Invalid override member ID.', 400, 'INVALID_MEMBER');
+    }
+    if (params.actor.role !== 'admin') {
+      throw new ForbiddenError('Only a Trip Admin can enable eligibility overrides.');
+    }
+  }
+
+  return {
+    overrideSet: computedOverrideSet,
+    hasOverride: computedOverrideSet.size > 0,
+  };
 }
 
 export async function createExpense(
@@ -938,26 +1271,51 @@ export async function createExpense(
     created_by_member_id?: string | null;
   }
 ): Promise<Expense> {
-  if (input.admin_override_eligibility || (input.override_member_ids && input.override_member_ids.length > 0)) {
-    await assertAdminMember(tripId, input.created_by_member_id);
+  const actor = await assertTripMember(tripId, input.created_by_member_id);
+  const bundle = await fetchTripBundleUnchecked(tripId);
+  if (bundle.trip.status === 'closed') {
+    throw new AppError('Reopen the trip before adding expenses.', 400, 'TRIP_CLOSED');
   }
 
-  const expenseId = crypto.randomUUID();
-  const now = new Date().toISOString();
-  const overrideSet = new Set(input.override_member_ids ?? []);
   const resolvedParticipants =
     input.split_type === 'equal'
-      ? await resolveEqualParticipantIds(tripId, input.participant_ids, input.expense_at, input.paid_by_member_id)
+      ? await resolveEqualParticipantIds(
+          bundle.members,
+          input.participant_ids,
+          input.expense_at,
+          input.paid_by_member_id
+        )
       : input.participant_ids;
+
+  if (input.admin_override_eligibility && actor.role !== 'admin') {
+    throw new ForbiddenError('Only a Trip Admin can enable eligibility overrides.');
+  }
+
+  const { overrideSet, hasOverride } = validateExpenseParticipantsAndEligibility({
+    members: bundle.members,
+    actor,
+    paidByMemberId: input.paid_by_member_id,
+    expenseAt: input.expense_at,
+    splitType: input.split_type,
+    participantIds: resolvedParticipants,
+    exactShares: input.exact_shares,
+    overrideMemberIds: input.override_member_ids,
+  });
 
   const allocations = buildSplits({
     splitType: input.split_type,
     amountMinor: input.amount_minor,
     paidByMemberId: input.paid_by_member_id,
     participantIds: resolvedParticipants,
-    exactShares: input.exact_shares,
+    exactShares: input.exact_shares?.map((s) => ({
+      ...s,
+      is_explicit_override: overrideSet.has(s.member_id) || Boolean(s.is_explicit_override),
+    })),
     overrideMemberIds: overrideSet,
   });
+
+  const expenseId = crypto.randomUUID();
+  const now = new Date().toISOString();
 
   const expense: Expense = {
     id: expenseId,
@@ -969,9 +1327,9 @@ export async function createExpense(
     paid_by_member_id: input.paid_by_member_id,
     split_type: input.split_type,
     is_fixed_upfront: Boolean(input.is_fixed_upfront),
-    admin_override_eligibility: Boolean(input.admin_override_eligibility || overrideSet.size > 0),
+    admin_override_eligibility: Boolean(input.admin_override_eligibility || hasOverride),
     notes: input.notes ?? '',
-    created_by_member_id: input.created_by_member_id ?? null,
+    created_by_member_id: actor.id,
     version: 1,
     created_at: now,
     updated_at: now,
@@ -1007,7 +1365,7 @@ export async function createExpense(
     created_by_member_id: expense.created_by_member_id,
     version: 1,
   });
-  if (eErr) throw new AppError(eErr.message, 500);
+  if (eErr) throwSupabaseError(eErr);
 
   const { error: sErr } = await supabase.from('expense_splits').insert(
     expense.splits.map((s) => ({
@@ -1020,7 +1378,7 @@ export async function createExpense(
   );
   if (sErr) {
     await supabase.from('expenses').delete().eq('id', expense.id);
-    throw new AppError(sErr.message, 500);
+    throwSupabaseError(sErr);
   }
 
   return expense;
@@ -1046,23 +1404,47 @@ export async function updateExpense(
     actor_member_id?: string | null;
   }
 ): Promise<Expense> {
-  if (input.admin_override_eligibility || (input.override_member_ids && input.override_member_ids.length > 0)) {
-    await assertAdminMember(tripId, input.actor_member_id);
+  const actor = await assertTripMember(tripId, input.actor_member_id);
+  const bundle = await fetchTripBundleUnchecked(tripId);
+  if (bundle.trip.status === 'closed') {
+    throw new AppError('Reopen the trip before editing expenses.', 400, 'TRIP_CLOSED');
   }
 
-  const now = new Date().toISOString();
-  const overrideSet = new Set(input.override_member_ids ?? []);
   const resolvedParticipants =
     input.split_type === 'equal'
-      ? await resolveEqualParticipantIds(tripId, input.participant_ids, input.expense_at, input.paid_by_member_id)
+      ? await resolveEqualParticipantIds(
+          bundle.members,
+          input.participant_ids,
+          input.expense_at,
+          input.paid_by_member_id
+        )
       : input.participant_ids;
 
+  if (input.admin_override_eligibility && actor.role !== 'admin') {
+    throw new ForbiddenError('Only a Trip Admin can enable eligibility overrides.');
+  }
+
+  const { overrideSet, hasOverride } = validateExpenseParticipantsAndEligibility({
+    members: bundle.members,
+    actor,
+    paidByMemberId: input.paid_by_member_id,
+    expenseAt: input.expense_at,
+    splitType: input.split_type,
+    participantIds: resolvedParticipants,
+    exactShares: input.exact_shares,
+    overrideMemberIds: input.override_member_ids,
+  });
+
+  const now = new Date().toISOString();
   const allocations = buildSplits({
     splitType: input.split_type,
     amountMinor: input.amount_minor,
     paidByMemberId: input.paid_by_member_id,
     participantIds: resolvedParticipants,
-    exactShares: input.exact_shares,
+    exactShares: input.exact_shares?.map((s) => ({
+      ...s,
+      is_explicit_override: overrideSet.has(s.member_id) || Boolean(s.is_explicit_override),
+    })),
     overrideMemberIds: overrideSet,
   });
 
@@ -1086,7 +1468,7 @@ export async function updateExpense(
       paid_by_member_id: input.paid_by_member_id,
       split_type: input.split_type,
       is_fixed_upfront: Boolean(input.is_fixed_upfront),
-      admin_override_eligibility: Boolean(input.admin_override_eligibility || overrideSet.size > 0),
+      admin_override_eligibility: Boolean(input.admin_override_eligibility || hasOverride),
       notes: input.notes ?? '',
       version: current.version + 1,
       updated_at: now,
@@ -1109,7 +1491,7 @@ export async function updateExpense(
     .eq('id', expenseId)
     .eq('trip_id', tripId)
     .maybeSingle();
-  if (fErr) throw new AppError(fErr.message, 500);
+  if (fErr) throwSupabaseError(fErr);
   if (!current) throw new NotFoundError('Expense not found');
 
   if (input.expected_version !== undefined && current.version !== input.expected_version) {
@@ -1126,20 +1508,26 @@ export async function updateExpense(
       paid_by_member_id: input.paid_by_member_id,
       split_type: input.split_type,
       is_fixed_upfront: Boolean(input.is_fixed_upfront),
-      admin_override_eligibility: Boolean(input.admin_override_eligibility || overrideSet.size > 0),
+      admin_override_eligibility: Boolean(input.admin_override_eligibility || hasOverride),
       notes: input.notes ?? '',
       version: current.version + 1,
       updated_at: now,
     })
     .eq('id', expenseId)
+    .eq('trip_id', tripId)
     .eq('version', current.version)
     .select('*')
     .maybeSingle();
 
-  if (uErr) throw new AppError(uErr.message, 500);
+  if (uErr) throwSupabaseError(uErr);
   if (!updatedExp) throw new ConflictError('Concurrent update detected on expense.');
 
-  await supabase.from('expense_splits').delete().eq('expense_id', expenseId);
+  const { error: delSplitsErr } = await supabase
+    .from('expense_splits')
+    .delete()
+    .eq('expense_id', expenseId);
+  if (delSplitsErr) throwSupabaseError(delSplitsErr);
+
   const newSplits = allocations.map((a) => ({
     id: crypto.randomUUID(),
     expense_id: expenseId,
@@ -1149,7 +1537,7 @@ export async function updateExpense(
   }));
 
   const { error: sErr } = await supabase.from('expense_splits').insert(newSplits);
-  if (sErr) throw new AppError(sErr.message, 500);
+  if (sErr) throwSupabaseError(sErr);
 
   return {
     ...(updatedExp as Omit<Expense, 'splits'>),
@@ -1158,7 +1546,17 @@ export async function updateExpense(
   };
 }
 
-export async function deleteExpense(tripId: string, expenseId: string): Promise<void> {
+export async function deleteExpense(
+  tripId: string,
+  expenseId: string,
+  actorMemberId?: string | null
+): Promise<void> {
+  await assertTripMember(tripId, actorMemberId);
+  const bundle = await fetchTripBundleUnchecked(tripId);
+  if (bundle.trip.status === 'closed') {
+    throw new AppError('Reopen the trip before deleting expenses.', 400, 'TRIP_CLOSED');
+  }
+
   const supabase = getServerSupabaseClient();
   if (!supabase) {
     const db = readLocalDb();
@@ -1169,12 +1567,14 @@ export async function deleteExpense(tripId: string, expenseId: string): Promise<
     return;
   }
 
-  const { error } = await supabase
+  const { data: deleted, error } = await supabase
     .from('expenses')
     .delete()
     .eq('id', expenseId)
-    .eq('trip_id', tripId);
-  if (error) throw new AppError(error.message, 500);
+    .eq('trip_id', tripId)
+    .select('id');
+  if (error) throwSupabaseError(error);
+  if (!deleted || deleted.length === 0) throw new NotFoundError('Expense not found');
 }
 
 export async function toggleSettlementPaid(
@@ -1184,8 +1584,21 @@ export async function toggleSettlementPaid(
     to_member_id: string;
     amount_minor: number;
     is_marked_paid: boolean;
+    actor_member_id?: string | null;
   }
 ): Promise<SettlementPayment> {
+  await assertTripMember(tripId, input.actor_member_id);
+  const bundle = await fetchTripBundleUnchecked(tripId);
+
+  if (input.from_member_id === input.to_member_id) {
+    throw new AppError('Payer and recipient must be different trip members.', 400, 'VALIDATION_ERROR');
+  }
+
+  const memberIds = new Set(bundle.members.map((m) => m.id));
+  if (!memberIds.has(input.from_member_id) || !memberIds.has(input.to_member_id)) {
+    throw new AppError('Settlement members must belong to this trip.', 400, 'INVALID_MEMBER');
+  }
+
   const now = input.is_marked_paid ? new Date().toISOString() : null;
   const supabase = getServerSupabaseClient();
 
@@ -1231,7 +1644,7 @@ export async function toggleSettlementPaid(
     .select('*')
     .single();
 
-  if (error) throw new AppError(error.message, 500);
+  if (error) throwSupabaseError(error);
   return {
     ...(data as SettlementPayment),
     amount_minor: Number(data.amount_minor),

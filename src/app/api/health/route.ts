@@ -1,10 +1,17 @@
 import { NextResponse } from 'next/server';
-import { isSupabaseConfigured } from '@/lib/supabase/server';
+import { checkSupabaseHealth } from '@/lib/db/repository';
+import { handleApiError } from '@/lib/api/errorHandler';
 
 export async function GET() {
-  return NextResponse.json({
-    ok: true,
-    storage_mode: isSupabaseConfigured() ? 'supabase' : 'local',
-    timestamp: new Date().toISOString(),
-  });
+  try {
+    const status = await checkSupabaseHealth();
+    return NextResponse.json({
+      ok: true,
+      storage_mode: status.storage_mode,
+      db_ready: status.db_ready,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    return handleApiError(err);
+  }
 }

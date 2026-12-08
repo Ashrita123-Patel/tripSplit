@@ -1,6 +1,6 @@
 'use client';
 
-import { use, useCallback, useEffect, useMemo, useState } from 'react';
+import { use, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
 import Link from 'next/link';
@@ -10,6 +10,7 @@ import {
   BarChart3,
   Check,
   Copy,
+  Lock,
   Map as MapIcon,
   Radio,
   Receipt,
@@ -19,6 +20,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
+import type { RealtimeChannel } from '@supabase/supabase-js';
 import type { TripBundle, TripMember } from '@/types/trip';
 import { getBrowserSupabaseClient } from '@/lib/supabase/client';
 import { formatMinorCurrency } from '@/lib/finance/currency';
@@ -64,27 +66,15 @@ export default function TripWorkspacePage({
   const [bundle, setBundle] = useState<TripBundle | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
+  const [authRequired, setAuthRequired] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<TabKey>('route');
   const [focusedStopId, setFocusedStopId] = useState<string | null>(null);
-  const [activeMemberId, setActiveMemberId] = useState<string | null>(null);
   const [realtimeLive, setRealtimeLive] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [switchingPersona, setSwitchingPersona] = useState(false);
 
-  const syncSavedMember = useCallback(
-    (data: TripBundle) => {
-      if (!data.members || data.members.length === 0) return;
-      const saved = localStorage.getItem(`tripsplit_member_${id}`);
-      if (saved && data.members.some((m) => m.id === saved)) {
-        setActiveMemberId((prev) => prev ?? saved);
-        return;
-      }
-      const admin = data.members.find((m) => m.role === 'admin') ?? data.members[0];
-      setActiveMemberId((prev) => prev ?? admin.id);
-      localStorage.setItem(`tripsplit_member_${id}`, admin.id);
-    },
-    [id]
-  );
+  const channelRef = useRef<RealtimeChannel | null>(null);
 
   const fetchBundle = useCallback(
     async (silent = false) => {
@@ -92,9 +82,15 @@ export default function TripWorkspacePage({
       try {
         const res = await fetch(`/api/trips/${id}`, { cache: 'no-store' });
         const data = (await res.json()) as TripBundle & { error?: string };
+        if (res.status === 401 || res.status === 403) {
+          setAuthRequired(true);
+          setBundle(null);
+          setErrorBanner(data.error || 'Please join this trip first.');
+          return;
+        }
         if (!res.ok) throw new Error(data.error || 'Failed to load trip');
+        setAuthRequired(false);
         setBundle(data);
-        syncSavedMember(data);
       } catch (err) {
         setErrorBanner(err instanceof Error ? err.message : 'Unable to load trip');
       } finally {
@@ -102,8 +98,19 @@ export default function TripWorkspacePage({
         setRefreshing(false);
       }
     },
-    [id, syncSavedMember]
+    [id]
   );
+
+  const refreshAndBroadcast = useCallback(async () => {
+    await fetchBundle(true);
+    if (channelRef.current) {
+      await channelRef.current.send({
+        type: 'broadcast',
+        event: 'trip-updated',
+        payload: { at: Date.now() },
+      });
+    }
+  }, [fetchBundle]);
 
   useEffect(() => {
     let active = true;
@@ -112,9 +119,14 @@ export default function TripWorkspacePage({
         const res = await fetch(`/api/trips/${id}`, { cache: 'no-store' });
         const data = (await res.json()) as TripBundle & { error?: string };
         if (!active) return;
+        if (res.status === 401 || res.status === 403) {
+          setAuthRequired(true);
+          setErrorBanner(data.error || 'Please join this trip first.');
+          return;
+        }
         if (!res.ok) throw new Error(data.error || 'Failed to load trip');
+        setAuthRequired(false);
         setBundle(data);
-        syncSavedMember(data);
       } catch (err) {
         if (!active) return;
         setErrorBanner(err instanceof Error ? err.message : 'Unable to load trip');
@@ -128,67 +140,65 @@ export default function TripWorkspacePage({
     return () => {
       active = false;
     };
-  }, [id, syncSavedMember]);
+  }, [id]);
 
-  // Real-time sync via Supabase Realtime + polling fallback for local mode
+  // Privacy-safe live sync: Supabase Realtime Broadcast (no raw DB rows exposed to anon) + polling fallback
   useEffect(() => {
     const supabase = getBrowserSupabaseClient();
     if (supabase && bundle?.storage_mode === 'supabase') {
       const channel = supabase
         .channel(`trip-sync-${id}`)
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'trips', filter: `id=eq.${id}` },
-          () => fetchBundle(true)
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'trip_members', filter: `trip_id=eq.${id}` },
-          () => fetchBundle(true)
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'trip_stops', filter: `trip_id=eq.${id}` },
-          () => fetchBundle(true)
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'expenses', filter: `trip_id=eq.${id}` },
-          () => fetchBundle(true)
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'expense_splits' },
-          () => fetchBundle(true)
-        )
-        .on(
-          'postgres_changes',
-          { event: '*', schema: 'public', table: 'settlement_payments', filter: `trip_id=eq.${id}` },
-          () => fetchBundle(true)
-        )
+        .on('broadcast', { event: 'trip-updated' }, () => {
+          fetchBundle(true);
+        })
         .subscribe((status) => {
           setRealtimeLive(status === 'SUBSCRIBED');
         });
+      channelRef.current = channel;
+
+      const interval = setInterval(() => {
+        fetchBundle(true);
+      }, 15000);
 
       return () => {
+        channelRef.current = null;
         supabase.removeChannel(channel);
+        clearInterval(interval);
       };
     }
 
     const interval = setInterval(() => {
       fetchBundle(true);
-    }, 12000);
+    }, 10000);
     return () => clearInterval(interval);
   }, [id, bundle?.storage_mode, fetchBundle]);
 
   const currentMember: TripMember | null = useMemo(() => {
     if (!bundle) return null;
-    return bundle.members.find((m) => m.id === activeMemberId) ?? bundle.members[0] ?? null;
-  }, [bundle, activeMemberId]);
+    if (bundle.current_member_id) {
+      const verified = bundle.members.find((m) => m.id === bundle.current_member_id);
+      if (verified) return verified;
+    }
+    return bundle.members[0] ?? null;
+  }, [bundle]);
 
-  const handleSelectMember = (memberId: string) => {
-    setActiveMemberId(memberId);
-    localStorage.setItem(`tripsplit_member_${id}`, memberId);
+  const handleDemoActAs = async (memberId: string) => {
+    if (!bundle?.trip.is_demo) return;
+    setSwitchingPersona(true);
+    try {
+      const res = await fetch('/api/demo/act-as', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ trip_id: bundle.trip.id, member_id: memberId }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Could not switch demo persona');
+      await fetchBundle(true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : 'Could not switch demo persona');
+    } finally {
+      setSwitchingPersona(false);
+    }
   };
 
   const handleFocusStopOnMap = useCallback((stopId: string) => {
@@ -250,8 +260,15 @@ export default function TripWorkspacePage({
     return (
       <div className="min-h-screen bg-[#DAF2F8] flex items-center justify-center p-6">
         <div className="max-w-md rounded-3xl border border-[#E6EFF3] bg-white p-7 text-center shadow-[0_20px_50px_rgba(22,30,70,0.1)]">
-          <p className="text-lg font-extrabold text-[#161E46]">Trip Not Found</p>
-          <p className="mt-1.5 text-xs text-[#6D7593]">{errorBanner ?? 'Check the trip ID or join code.'}</p>
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-[#FEF5CC] text-[#8E6A06]">
+            <Lock className="h-6 w-6" />
+          </div>
+          <p className="mt-3 text-lg font-extrabold text-[#161E46]">
+            {authRequired ? 'Trip Membership Required' : 'Trip Not Found'}
+          </p>
+          <p className="mt-1.5 text-xs text-[#6D7593]">
+            {errorBanner ?? 'Join with an invite link or code to access this trip.'}
+          </p>
           <Link
             href="/"
             className="mt-5 inline-flex items-center gap-1.5 rounded-full bg-[#1B9C99] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#15827F]"
@@ -282,7 +299,6 @@ export default function TripWorkspacePage({
         {/* Left Teal Sidebar (Desktop) */}
         <aside className="hidden w-60 shrink-0 flex-col justify-between py-5 pl-3 pr-0 text-white md:flex">
           <div>
-            {/* Brand + Back Home */}
             <Link
               href="/"
               className="group flex items-center gap-2.5 px-3 py-1.5 rounded-2xl transition hover:bg-white/10"
@@ -307,7 +323,6 @@ export default function TripWorkspacePage({
               </div>
             </Link>
 
-            {/* Navigation Items with White Connected Active Pill */}
             <nav className="mt-7 space-y-1.5">
               {tabs.map((tab) => {
                 const active = activeTab === tab.key;
@@ -345,7 +360,6 @@ export default function TripWorkspacePage({
             </nav>
           </div>
 
-          {/* Bottom Sidebar Highlight Card (Inspired by reference promo card) */}
           <div className="mr-3 mt-6 rounded-2xl bg-[#36AFA9]/75 p-4 text-white border border-white/15">
             <div className="flex items-center justify-between">
               <span className="inline-flex h-8 w-8 items-center justify-center rounded-xl bg-[#F6BBC6] text-[#161E46]">
@@ -371,7 +385,6 @@ export default function TripWorkspacePage({
 
         {/* Main White Workspace Card */}
         <div className="flex-1 rounded-[22px] bg-white px-4 py-5 sm:px-7 sm:py-6 min-h-[calc(100vh-3rem)]">
-          {/* Top Bar */}
           <header className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E6EFF3] pb-4">
             <div className="flex items-center gap-3">
               <Link
@@ -427,25 +440,37 @@ export default function TripWorkspacePage({
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              {/* Acting As Pill */}
+              {/* Verified Session Identity (Dropdown only on Demo Trip; fixed verified pill on real trips) */}
               <div className="flex items-center gap-2 rounded-full border border-[#E6EFF3] bg-[#F5FAFC] px-3 py-1.5 text-xs">
                 <span
                   className="h-2.5 w-2.5 rounded-full"
                   style={{ backgroundColor: currentMember?.avatar_color ?? '#1B9C99' }}
                 />
-                <span className="text-[#6D7593] hidden sm:inline">Acting as:</span>
-                <select
-                  aria-label="Acting as member"
-                  value={currentMember?.id ?? ''}
-                  onChange={(e) => handleSelectMember(e.target.value)}
-                  className="bg-transparent font-bold text-[#161E46] outline-none cursor-pointer"
-                >
-                  {members.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.display_name} ({m.role === 'admin' ? 'Admin' : 'Member'})
-                    </option>
-                  ))}
-                </select>
+                {trip.is_demo ? (
+                  <>
+                    <span className="text-[#6D7593] hidden sm:inline">Demo as:</span>
+                    <select
+                      aria-label="Acting as demo member"
+                      disabled={switchingPersona}
+                      value={currentMember?.id ?? ''}
+                      onChange={(e) => handleDemoActAs(e.target.value)}
+                      className="bg-transparent font-bold text-[#161E46] outline-none cursor-pointer disabled:opacity-50"
+                    >
+                      {members.map((m) => (
+                        <option key={m.id} value={m.id}>
+                          {m.display_name} ({m.role === 'admin' ? 'Admin' : 'Member'})
+                        </option>
+                      ))}
+                    </select>
+                  </>
+                ) : (
+                  <span className="font-bold text-[#161E46]">
+                    {currentMember?.display_name}{' '}
+                    <span className="font-semibold text-[#6D7593]">
+                      ({currentMember?.role === 'admin' ? 'Admin' : 'Member'})
+                    </span>
+                  </span>
+                )}
                 {currentMemberBalance && (
                   <span
                     className={`ml-0.5 rounded-full px-2 py-0.5 font-mono text-[11px] font-bold tabular-nums ${
@@ -476,15 +501,12 @@ export default function TripWorkspacePage({
                 className="hidden lg:inline-flex items-center gap-1.5 rounded-full bg-[#F2F9FB] px-3 py-1.5 text-[11px] font-semibold text-[#6D7593]"
                 title={realtimeLive ? 'Supabase Realtime Connected' : 'Auto-sync active'}
               >
-                <Radio
-                  className={`h-3 w-3 ${realtimeLive ? 'text-[#1B9C99]' : 'text-[#1B9C99]'}`}
-                />
+                <Radio className="h-3 w-3 text-[#1B9C99]" />
                 {realtimeLive ? 'Live' : bundle.storage_mode === 'local' ? 'Local Sync' : 'Synced'}
               </span>
             </div>
           </header>
 
-          {/* Error Banner */}
           {errorBanner && (
             <div className="mt-4 flex items-center justify-between gap-3 rounded-2xl border border-[#F6BBC6] bg-[#FFF2F5] px-4 py-3 text-sm font-medium text-[#A83857]">
               <span className="inline-flex items-center gap-2">
@@ -501,14 +523,13 @@ export default function TripWorkspacePage({
             </div>
           )}
 
-          {/* Main Tab Content */}
           <main className="mt-5">
             {activeTab === 'route' && (
               <RoutePlanner
                 tripId={trip.id}
                 stops={stops}
                 isClosed={isClosed}
-                onRefresh={() => fetchBundle(true)}
+                onRefresh={refreshAndBroadcast}
                 onError={(msg) => setErrorBanner(msg)}
                 onViewStopOnMap={handleFocusStopOnMap}
               />
@@ -530,7 +551,6 @@ export default function TripWorkspacePage({
                   onSelectStop={setFocusedStopId}
                 />
 
-                {/* Leg Breakdown Summary */}
                 <div className="rounded-2xl border border-[#E6EFF3] bg-[#F8FCFD] p-4">
                   <h3 className="text-sm font-bold text-[#161E46]">Journey Legs Summary</h3>
                   <div className="mt-3 divide-y divide-[#E6EFF3]">
@@ -589,7 +609,7 @@ export default function TripWorkspacePage({
                 currentMember={currentMember}
                 isClosed={isClosed}
                 allSettled={allSettled}
-                onRefresh={() => fetchBundle(true)}
+                onRefresh={refreshAndBroadcast}
                 onError={(msg) => setErrorBanner(msg)}
               />
             )}
@@ -602,8 +622,8 @@ export default function TripWorkspacePage({
                 expenses={expenses}
                 settlementPayments={settlement_payments}
                 currentMember={currentMember}
-                onSelectMember={handleSelectMember}
-                onRefresh={() => fetchBundle(true)}
+                onSelectMember={handleDemoActAs}
+                onRefresh={refreshAndBroadcast}
                 onError={(msg) => setErrorBanner(msg)}
               />
             )}
@@ -615,7 +635,7 @@ export default function TripWorkspacePage({
                 expenses={expenses}
                 settlementPayments={settlement_payments}
                 currentMember={currentMember}
-                onRefresh={() => fetchBundle(true)}
+                onRefresh={refreshAndBroadcast}
                 onError={(msg) => setErrorBanner(msg)}
               />
             )}

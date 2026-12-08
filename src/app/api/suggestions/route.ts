@@ -2,13 +2,17 @@ import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { lookupCuratedCity } from '@/lib/geo/stops';
 import { handleApiError } from '@/lib/api/errorHandler';
+import { enforceCsrfOrigin } from '@/lib/api/csrf';
+import { enforceRateLimit } from '@/lib/api/rateLimit';
 
 const SuggestionSchema = z.object({
-  stop_name: z.string().min(1).max(120),
+  stop_name: z.string().trim().min(1).max(120),
 });
 
 export async function POST(req: Request) {
   try {
+    enforceCsrfOrigin(req);
+    enforceRateLimit(req, 'suggestions', { limit: 30, windowMs: 60_000 });
     const { stop_name } = SuggestionSchema.parse(await req.json());
     const curated = lookupCuratedCity(stop_name);
     const geminiKey = process.env.GEMINI_API_KEY;

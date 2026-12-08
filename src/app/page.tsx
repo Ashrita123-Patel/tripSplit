@@ -105,8 +105,6 @@ export default function HomePage() {
       if (!res.ok) throw new Error(data.error || 'Failed to create trip');
 
       const createdTripId = data.bundle.trip.id;
-      const creatorMemberId = data.creator_member.id;
-      localStorage.setItem(`tripsplit_member_${createdTripId}`, creatorMemberId);
       router.push(`/trip/${createdTripId}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create trip');

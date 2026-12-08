@@ -120,19 +120,22 @@ TripSplit is a mobile-first, multi-user collaborative web app where friend group
    ```
    Variables in `.env.example`:
    - `NEXT_PUBLIC_SUPABASE_URL` — Your Supabase project URL
-   - `NEXT_PUBLIC_SUPABASE_ANON_KEY` — Your Supabase anon/public key
-   - `GEMINI_API_KEY` *(Optional)* — Google Gemini API key for stop sightseeing/food tips (falls back to curated local tips if omitted)
+   - `NEXT_PUBLIC_SUPABASE_ANON_KEY` — Your Supabase anon/public key (used only for Realtime Broadcast)
+   - `SUPABASE_SERVICE_ROLE_KEY` — Server-only Supabase service-role key (never prefix with `NEXT_PUBLIC_`)
+   - `SESSION_SECRET` — Server-only random secret (`>= 32` chars) for HMAC-SHA256 HttpOnly session cookies
+   - `ALLOW_DEMO_RESET` *(Optional)* — Set to `"true"` to enable `POST /api/demo/reset` in production (`false` by default in production)
+   - `GEMINI_API_KEY` *(Optional)* — Server-only Google Gemini API key for stop sightseeing/food tips (falls back to curated local tips if omitted)
 
-   *(If Supabase env vars are omitted locally, TripSplit automatically stores data in `.tripsplit-local-db.json`.)*
+   *(If Supabase env vars are omitted locally, TripSplit automatically stores data in `.tripsplit-local-db.json`. In production, Supabase env vars and `SESSION_SECRET` are required.)*
 
 3. **Initialize Supabase Database (when using Supabase):**
    - Open your Supabase **SQL Editor**.
-   - Run [`supabase/schema.sql`](supabase/schema.sql).
-   - Run [`supabase/seed.sql`](supabase/seed.sql).
+   - Run [`supabase/schema.sql`](supabase/schema.sql) (or [`supabase/migrations/20261208_security_hardening.sql`](supabase/migrations/20261208_security_hardening.sql) if upgrading an existing database).
+   - Run [`supabase/seed.sql`](supabase/seed.sql) to seed the demo trip.
 
 4. **Run tests, dev server, or production build:**
    ```bash
-   npm test        # Run Vitest suite (src/lib/finance/__tests__/finance.test.ts)
+   npm test        # Run Vitest suite (finance & security tests)
    npm run dev     # Start Next.js dev server at http://localhost:3000
    npm run lint    # Run ESLint
    npm run build   # Build for production
@@ -145,5 +148,5 @@ TripSplit is a mobile-first, multi-user collaborative web app where friend group
 
 1. Push the repository to GitHub (`.env.local` and `.tripsplit-local-db.json` are gitignored; never commit API keys).
 2. Import the project in **Vercel**.
-3. Add `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, and (optionally) `GEMINI_API_KEY` in **Project Settings → Environment Variables**.
+3. Add `NEXT_PUBLIC_SUPABASE_URL`, `NEXT_PUBLIC_SUPABASE_ANON_KEY`, `SUPABASE_SERVICE_ROLE_KEY`, `SESSION_SECRET`, and optionally `ALLOW_DEMO_RESET` / `GEMINI_API_KEY` in **Project Settings → Environment Variables**.
 4. Deploy — Vercel builds and serves the Next.js app automatically.

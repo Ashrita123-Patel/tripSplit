@@ -278,11 +278,11 @@ export default function RoutePlanner({
         {!isClosed && (
           <button
             type="button"
-            onClick={() => openInsertModal(stops.length)}
+            onClick={() => openInsertModal(Math.max(1, stops.length - 1))}
             className="inline-flex items-center gap-1.5 rounded-full bg-[#1B9C99] px-4 py-2 text-sm font-bold text-white shadow-xs transition hover:bg-[#15827F]"
           >
             <Plus className="h-4 w-4" />
-            Add Final / Stop
+            Add Stop
           </button>
         )}
       </div>
@@ -527,6 +527,32 @@ export default function RoutePlanner({
                   className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
                 />
               </div>
+
+              {!editingStop && insertModalIndex !== null && stops.length >= 2 && (
+                <div>
+                  <label className="block text-xs font-semibold uppercase tracking-wide text-[#6D7593]">
+                    Where to Add
+                  </label>
+                  <select
+                    value={insertModalIndex}
+                    onChange={(e) => setInsertModalIndex(Number(e.target.value))}
+                    className="mt-1 w-full rounded-xl border border-[#D9E7ED] bg-white px-3 py-2 text-sm text-[#161E46] focus:border-[#1B9C99] focus:outline-none"
+                  >
+                    {stops.slice(1).map((nextStop, i) => {
+                      const insertAt = i + 1;
+                      const prevStop = stops[i];
+                      return (
+                        <option key={nextStop.id} value={insertAt}>
+                          Between {prevStop.name} → {nextStop.name} (keeps {stops[stops.length - 1].name} as destination)
+                        </option>
+                      );
+                    })}
+                    <option value={stops.length}>
+                      At the end (make this the new Destination)
+                    </option>
+                  </select>
+                </div>
+              )}
 
               {(editingStop ? editingStop.order_index > 0 : (insertModalIndex ?? 1) > 0) && (
                 <div>

@@ -112,12 +112,10 @@ export default function MembersPanel({
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(currentMember?.id ? { 'x-member-id': currentMember.id } : {}),
         },
         body: JSON.stringify({
           member_id: memberId,
           ...patch,
-          actor_member_id: currentMember?.id ?? null,
         }),
       });
       const data = await res.json();
@@ -285,7 +283,7 @@ export default function MembersPanel({
                       )}
                       {isSelf && (
                         <span className="rounded-full bg-[#161E46] px-2.5 py-0.5 text-[10px] font-bold text-white">
-                          Acting As
+                          You
                         </span>
                       )}
                     </div>
@@ -302,7 +300,7 @@ export default function MembersPanel({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-1.5">
-                  {!isSelf && (
+                  {trip.is_demo && !isSelf && (
                     <button
                       type="button"
                       onClick={() => onSelectMember(m.id)}

@@ -1,10 +1,11 @@
--- TripSplit PostgreSQL Schema for Supabase
--- Run this in the Supabase SQL Editor before running supabase/seed.sql
+-- TripSplit PostgreSQL Schema for Supabase (Hardened Production Version)
+-- Run this in the Supabase SQL Editor before running supabase/seed.sql.
+-- Safe to run on both fresh databases and existing TripSplit databases.
 
 CREATE EXTENSION IF NOT EXISTS "pgcrypto";
 
 -- 1. Trips
-CREATE TABLE IF NOT EXISTS trips (
+CREATE TABLE IF NOT EXISTS public.trips (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   name text NOT NULL,
   origin text NOT NULL,
@@ -21,9 +22,9 @@ CREATE TABLE IF NOT EXISTS trips (
 );
 
 -- 2. Trip Members
-CREATE TABLE IF NOT EXISTS trip_members (
+CREATE TABLE IF NOT EXISTS public.trip_members (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  trip_id uuid NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+  trip_id uuid NOT NULL REFERENCES public.trips(id) ON DELETE CASCADE,
   display_name text NOT NULL,
   role text NOT NULL DEFAULT 'member' CHECK (role IN ('admin', 'member')),
   status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'left')),
@@ -34,12 +35,12 @@ CREATE TABLE IF NOT EXISTS trip_members (
   created_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS idx_trip_members_trip_id ON trip_members(trip_id);
+CREATE INDEX IF NOT EXISTS idx_trip_members_trip_id ON public.trip_members(trip_id);
 
 -- 3. Multi-Stop Route
-CREATE TABLE IF NOT EXISTS trip_stops (
+CREATE TABLE IF NOT EXISTS public.trip_stops (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  trip_id uuid NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+  trip_id uuid NOT NULL REFERENCES public.trips(id) ON DELETE CASCADE,
   order_index integer NOT NULL,
   name text NOT NULL,
   stop_type text NOT NULL DEFAULT 'stop' CHECK (stop_type IN ('origin', 'stop', 'destination')),
@@ -58,47 +59,47 @@ CREATE TABLE IF NOT EXISTS trip_stops (
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS idx_trip_stops_trip_order ON trip_stops(trip_id, order_index);
+CREATE INDEX IF NOT EXISTS idx_trip_stops_trip_order ON public.trip_stops(trip_id, order_index);
 
 -- 4. Expenses (all monetary amounts stored as integer minor units, e.g. paise/cents)
-CREATE TABLE IF NOT EXISTS expenses (
+CREATE TABLE IF NOT EXISTS public.expenses (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  trip_id uuid NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+  trip_id uuid NOT NULL REFERENCES public.trips(id) ON DELETE CASCADE,
   title text NOT NULL,
   amount_minor bigint NOT NULL CHECK (amount_minor > 0),
   category text NOT NULL CHECK (category IN ('stay', 'food', 'transport', 'activities', 'shopping', 'other')),
   expense_at timestamptz NOT NULL,
-  paid_by_member_id uuid NOT NULL REFERENCES trip_members(id) ON DELETE RESTRICT,
+  paid_by_member_id uuid NOT NULL REFERENCES public.trip_members(id) ON DELETE RESTRICT,
   split_type text NOT NULL CHECK (split_type IN ('equal', 'exact')),
   is_fixed_upfront boolean NOT NULL DEFAULT false,
   admin_override_eligibility boolean NOT NULL DEFAULT false,
   notes text NOT NULL DEFAULT '',
-  created_by_member_id uuid REFERENCES trip_members(id) ON DELETE SET NULL,
+  created_by_member_id uuid REFERENCES public.trip_members(id) ON DELETE SET NULL,
   version integer NOT NULL DEFAULT 1,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS idx_expenses_trip_date ON expenses(trip_id, expense_at);
+CREATE INDEX IF NOT EXISTS idx_expenses_trip_date ON public.expenses(trip_id, expense_at);
 
 -- 5. Expense Splits
-CREATE TABLE IF NOT EXISTS expense_splits (
+CREATE TABLE IF NOT EXISTS public.expense_splits (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  expense_id uuid NOT NULL REFERENCES expenses(id) ON DELETE CASCADE,
-  member_id uuid NOT NULL REFERENCES trip_members(id) ON DELETE RESTRICT,
+  expense_id uuid NOT NULL REFERENCES public.expenses(id) ON DELETE CASCADE,
+  member_id uuid NOT NULL REFERENCES public.trip_members(id) ON DELETE RESTRICT,
   share_minor bigint NOT NULL CHECK (share_minor >= 0),
   is_explicit_override boolean NOT NULL DEFAULT false,
   UNIQUE (expense_id, member_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_expense_splits_expense_id ON expense_splits(expense_id);
+CREATE INDEX IF NOT EXISTS idx_expense_splits_expense_id ON public.expense_splits(expense_id);
 
 -- 6. Settlement Payment Tracking
-CREATE TABLE IF NOT EXISTS settlement_payments (
+CREATE TABLE IF NOT EXISTS public.settlement_payments (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  trip_id uuid NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
-  from_member_id uuid NOT NULL REFERENCES trip_members(id) ON DELETE CASCADE,
-  to_member_id uuid NOT NULL REFERENCES trip_members(id) ON DELETE CASCADE,
+  trip_id uuid NOT NULL REFERENCES public.trips(id) ON DELETE CASCADE,
+  from_member_id uuid NOT NULL REFERENCES public.trip_members(id) ON DELETE CASCADE,
+  to_member_id uuid NOT NULL REFERENCES public.trip_members(id) ON DELETE CASCADE,
   amount_minor bigint NOT NULL CHECK (amount_minor > 0),
   is_marked_paid boolean NOT NULL DEFAULT false,
   paid_at timestamptz,
@@ -106,7 +107,7 @@ CREATE TABLE IF NOT EXISTS settlement_payments (
 );
 
 -- Atomic RPC: Insert a stop at any index safely under row lock
-CREATE OR REPLACE FUNCTION insert_trip_stop(
+CREATE OR REPLACE FUNCTION public.insert_trip_stop(
   p_trip_id uuid,
   p_insert_index integer,
   p_name text,
@@ -118,26 +119,27 @@ CREATE OR REPLACE FUNCTION insert_trip_stop(
   p_lat double precision DEFAULT NULL,
   p_lng double precision DEFAULT NULL
 )
-RETURNS trip_stops
+RETURNS public.trip_stops
 LANGUAGE plpgsql
+SET search_path = public
 AS $$
 DECLARE
   v_count integer;
   v_idx integer;
-  v_inserted trip_stops;
+  v_inserted public.trip_stops;
 BEGIN
-  PERFORM id FROM trip_stops WHERE trip_id = p_trip_id FOR UPDATE;
+  PERFORM id FROM public.trip_stops WHERE trip_id = p_trip_id FOR UPDATE;
 
-  SELECT COUNT(*) INTO v_count FROM trip_stops WHERE trip_id = p_trip_id;
+  SELECT COUNT(*) INTO v_count FROM public.trip_stops WHERE trip_id = p_trip_id;
   v_idx := GREATEST(0, LEAST(p_insert_index, v_count));
 
-  UPDATE trip_stops
+  UPDATE public.trip_stops
   SET order_index = order_index + 1,
       version = version + 1,
       updated_at = now()
   WHERE trip_id = p_trip_id AND order_index >= v_idx;
 
-  INSERT INTO trip_stops (
+  INSERT INTO public.trip_stops (
     trip_id, order_index, name, stop_type, travel_mode_from_prev,
     arrival_at, departure_at, duration_minutes, notes, lat, lng
   )
@@ -156,8 +158,7 @@ BEGIN
   )
   RETURNING * INTO v_inserted;
 
-  -- Normalize origin / stop / destination types
-  UPDATE trip_stops
+  UPDATE public.trip_stops
   SET stop_type = CASE
         WHEN order_index = 0 THEN 'origin'
         WHEN order_index = v_count THEN 'destination'
@@ -169,24 +170,25 @@ BEGIN
       END
   WHERE trip_id = p_trip_id;
 
-  SELECT * INTO v_inserted FROM trip_stops WHERE id = v_inserted.id;
+  SELECT * INTO v_inserted FROM public.trip_stops WHERE id = v_inserted.id;
   RETURN v_inserted;
 END;
 $$;
 
 -- Atomic RPC: Reorder all stops safely
-CREATE OR REPLACE FUNCTION reorder_trip_stops(
+CREATE OR REPLACE FUNCTION public.reorder_trip_stops(
   p_trip_id uuid,
   p_ordered_ids uuid[]
 )
-RETURNS SETOF trip_stops
+RETURNS SETOF public.trip_stops
 LANGUAGE plpgsql
+SET search_path = public
 AS $$
 DECLARE
   v_total integer;
   v_i integer;
 BEGIN
-  PERFORM id FROM trip_stops WHERE trip_id = p_trip_id FOR UPDATE;
+  PERFORM id FROM public.trip_stops WHERE trip_id = p_trip_id FOR UPDATE;
   v_total := array_length(p_ordered_ids, 1);
 
   IF v_total IS NULL OR v_total = 0 THEN
@@ -194,7 +196,7 @@ BEGIN
   END IF;
 
   FOR v_i IN 1..v_total LOOP
-    UPDATE trip_stops
+    UPDATE public.trip_stops
     SET order_index = v_i - 1,
         stop_type = CASE
           WHEN v_i = 1 THEN 'origin'
@@ -211,40 +213,41 @@ BEGIN
   END LOOP;
 
   RETURN QUERY
-  SELECT * FROM trip_stops WHERE trip_id = p_trip_id ORDER BY order_index ASC;
+  SELECT * FROM public.trip_stops WHERE trip_id = p_trip_id ORDER BY order_index ASC;
 END;
 $$;
 
 -- Atomic RPC: Delete a stop and re-index cleanly
-CREATE OR REPLACE FUNCTION delete_trip_stop(
+CREATE OR REPLACE FUNCTION public.delete_trip_stop(
   p_trip_id uuid,
   p_stop_id uuid
 )
 RETURNS void
 LANGUAGE plpgsql
+SET search_path = public
 AS $$
 DECLARE
   v_count integer;
 BEGIN
-  PERFORM id FROM trip_stops WHERE trip_id = p_trip_id FOR UPDATE;
+  PERFORM id FROM public.trip_stops WHERE trip_id = p_trip_id FOR UPDATE;
 
-  DELETE FROM trip_stops WHERE id = p_stop_id AND trip_id = p_trip_id;
+  DELETE FROM public.trip_stops WHERE id = p_stop_id AND trip_id = p_trip_id;
 
   WITH ordered AS (
     SELECT id, ROW_NUMBER() OVER (ORDER BY order_index ASC) - 1 AS new_idx
-    FROM trip_stops
+    FROM public.trip_stops
     WHERE trip_id = p_trip_id
   )
-  UPDATE trip_stops s
+  UPDATE public.trip_stops s
   SET order_index = o.new_idx,
       version = s.version + 1,
       updated_at = now()
   FROM ordered o
   WHERE s.id = o.id;
 
-  SELECT COUNT(*) INTO v_count FROM trip_stops WHERE trip_id = p_trip_id;
+  SELECT COUNT(*) INTO v_count FROM public.trip_stops WHERE trip_id = p_trip_id;
 
-  UPDATE trip_stops
+  UPDATE public.trip_stops
   SET stop_type = CASE
         WHEN order_index = 0 THEN 'origin'
         WHEN order_index = v_count - 1 THEN 'destination'
@@ -258,65 +261,66 @@ BEGIN
 END;
 $$;
 
--- Enable Row Level Security with trip-scoped Realtime compatibility
--- Note: TripSplit enforces Admin vs Member authorization and invite-code scoping in Next.js API routes.
-ALTER TABLE trips ENABLE ROW LEVEL SECURITY;
-ALTER TABLE trip_members ENABLE ROW LEVEL SECURITY;
-ALTER TABLE trip_stops ENABLE ROW LEVEL SECURITY;
-ALTER TABLE expenses ENABLE ROW LEVEL SECURITY;
-ALTER TABLE expense_splits ENABLE ROW LEVEL SECURITY;
-ALTER TABLE settlement_payments ENABLE ROW LEVEL SECURITY;
+-- Enable Row Level Security on every application table
+ALTER TABLE public.trips ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.trip_members ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.trip_stops ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.expenses ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.expense_splits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.settlement_payments ENABLE ROW LEVEL SECURITY;
 
-DO $$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'trips' AND policyname = 'trips_public_rw') THEN
-    CREATE POLICY trips_public_rw ON trips FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'trip_members' AND policyname = 'trip_members_public_rw') THEN
-    CREATE POLICY trip_members_public_rw ON trip_members FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'trip_stops' AND policyname = 'trip_stops_public_rw') THEN
-    CREATE POLICY trip_stops_public_rw ON trip_stops FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'expenses' AND policyname = 'expenses_public_rw') THEN
-    CREATE POLICY expenses_public_rw ON expenses FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'expense_splits' AND policyname = 'expense_splits_public_rw') THEN
-    CREATE POLICY expense_splits_public_rw ON expense_splits FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-  IF NOT EXISTS (SELECT 1 FROM pg_policies WHERE tablename = 'settlement_payments' AND policyname = 'settlement_payments_public_rw') THEN
-    CREATE POLICY settlement_payments_public_rw ON settlement_payments FOR ALL USING (true) WITH CHECK (true);
-  END IF;
-END $$;
+-- Remove any legacy unrestricted public policies
+DROP POLICY IF EXISTS trips_public_rw ON public.trips;
+DROP POLICY IF EXISTS trip_members_public_rw ON public.trip_members;
+DROP POLICY IF EXISTS trip_stops_public_rw ON public.trip_stops;
+DROP POLICY IF EXISTS expenses_public_rw ON public.expenses;
+DROP POLICY IF EXISTS expense_splits_public_rw ON public.expense_splits;
+DROP POLICY IF EXISTS settlement_payments_public_rw ON public.settlement_payments;
 
--- Enable Supabase Realtime publication for live collaborative updates
-DO $$
-BEGIN
-  ALTER PUBLICATION supabase_realtime ADD TABLE trips;
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-DO $$
-BEGIN
-  ALTER PUBLICATION supabase_realtime ADD TABLE trip_members;
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-DO $$
-BEGIN
-  ALTER PUBLICATION supabase_realtime ADD TABLE trip_stops;
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-DO $$
-BEGIN
-  ALTER PUBLICATION supabase_realtime ADD TABLE expenses;
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-DO $$
-BEGIN
-  ALTER PUBLICATION supabase_realtime ADD TABLE expense_splits;
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
-DO $$
-BEGIN
-  ALTER PUBLICATION supabase_realtime ADD TABLE settlement_payments;
-EXCEPTION WHEN duplicate_object THEN NULL;
-END $$;
+-- Revoke direct table and RPC access from anon/authenticated/public.
+-- All authenticated & authorized reads/writes happen through Next.js API routes
+-- using SUPABASE_SERVICE_ROLE_KEY after verifying signed HttpOnly session tokens.
+REVOKE ALL ON TABLE
+  public.trips,
+  public.trip_members,
+  public.trip_stops,
+  public.expenses,
+  public.expense_splits,
+  public.settlement_payments
+FROM PUBLIC, anon, authenticated;
+
+GRANT ALL ON TABLE
+  public.trips,
+  public.trip_members,
+  public.trip_stops,
+  public.expenses,
+  public.expense_splits,
+  public.settlement_payments
+TO service_role;
+
+REVOKE ALL ON FUNCTION public.insert_trip_stop(uuid, integer, text, text, timestamptz, timestamptz, integer, text, double precision, double precision) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.reorder_trip_stops(uuid, uuid[]) FROM PUBLIC, anon, authenticated;
+REVOKE ALL ON FUNCTION public.delete_trip_stop(uuid, uuid) FROM PUBLIC, anon, authenticated;
+
+GRANT EXECUTE ON FUNCTION public.insert_trip_stop(uuid, integer, text, text, timestamptz, timestamptz, integer, text, double precision, double precision) TO service_role;
+GRANT EXECUTE ON FUNCTION public.reorder_trip_stops(uuid, uuid[]) TO service_role;
+GRANT EXECUTE ON FUNCTION public.delete_trip_stop(uuid, uuid) TO service_role;
+
+-- Explicit service_role-only RLS policies (defense in depth; anon/authenticated have zero policies -> denied)
+DROP POLICY IF EXISTS trips_service_role_all ON public.trips;
+CREATE POLICY trips_service_role_all ON public.trips FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS trip_members_service_role_all ON public.trip_members;
+CREATE POLICY trip_members_service_role_all ON public.trip_members FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS trip_stops_service_role_all ON public.trip_stops;
+CREATE POLICY trip_stops_service_role_all ON public.trip_stops FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS expenses_service_role_all ON public.expenses;
+CREATE POLICY expenses_service_role_all ON public.expenses FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS expense_splits_service_role_all ON public.expense_splits;
+CREATE POLICY expense_splits_service_role_all ON public.expense_splits FOR ALL TO service_role USING (true) WITH CHECK (true);
+
+DROP POLICY IF EXISTS settlement_payments_service_role_all ON public.settlement_payments;
+CREATE POLICY settlement_payments_service_role_all ON public.settlement_payments FOR ALL TO service_role USING (true) WITH CHECK (true);

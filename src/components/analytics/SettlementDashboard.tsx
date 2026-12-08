@@ -92,12 +92,10 @@ export default function SettlementDashboard({
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          ...(currentMember?.id ? { 'x-member-id': currentMember.id } : {}),
         },
         body: JSON.stringify({
           status: nextStatus,
           expected_version: trip.version,
-          actor_member_id: currentMember?.id ?? null,
         }),
       });
       const data = await res.json();

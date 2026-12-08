@@ -1,10 +1,13 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { createExpense, deleteExpense, updateExpense } from '@/lib/db/repository';
-import { getActorMemberId, handleApiError } from '@/lib/api/errorHandler';
+import { handleApiError } from '@/lib/api/errorHandler';
+import { requireTripMember } from '@/lib/api/auth';
+
+const TripIdSchema = z.string().uuid();
 
 const ExpensePayloadSchema = z.object({
-  title: z.string().min(1).max(160),
+  title: z.string().trim().min(1).max(160),
   amount_minor: z.number().int().positive(),
   category: z.enum(['stay', 'food', 'transport', 'activities', 'shopping', 'other']),
   expense_at: z.string().min(8),
@@ -24,7 +27,6 @@ const ExpensePayloadSchema = z.object({
     .optional(),
   override_member_ids: z.array(z.string().uuid()).optional(),
   notes: z.string().max(500).optional(),
-  actor_member_id: z.string().uuid().optional().nullable(),
 });
 
 const UpdateExpenseSchema = ExpensePayloadSchema.extend({
@@ -38,10 +40,12 @@ export async function POST(
 ) {
   try {
     const { id } = await context.params;
+    const tripId = TripIdSchema.parse(id);
+    const member = await requireTripMember(req, tripId);
     const body = ExpensePayloadSchema.parse(await req.json());
-    const expense = await createExpense(id, {
+    const expense = await createExpense(tripId, {
       ...body,
-      created_by_member_id: getActorMemberId(req, body.actor_member_id),
+      created_by_member_id: member.id,
     });
     return NextResponse.json({ expense }, { status: 201 });
   } catch (err) {
@@ -55,10 +59,12 @@ export async function PATCH(
 ) {
   try {
     const { id } = await context.params;
+    const tripId = TripIdSchema.parse(id);
+    const member = await requireTripMember(req, tripId);
     const body = UpdateExpenseSchema.parse(await req.json());
-    const expense = await updateExpense(id, body.expense_id, {
+    const expense = await updateExpense(tripId, body.expense_id, {
       ...body,
-      actor_member_id: getActorMemberId(req, body.actor_member_id),
+      actor_member_id: member.id,
     });
     return NextResponse.json({ expense });
   } catch (err) {
@@ -72,12 +78,11 @@ export async function DELETE(
 ) {
   try {
     const { id } = await context.params;
+    const tripId = TripIdSchema.parse(id);
+    const member = await requireTripMember(req, tripId);
     const { searchParams } = new URL(req.url);
-    const expenseId = searchParams.get('expense_id');
-    if (!expenseId) {
-      return NextResponse.json({ error: 'expense_id query param is required' }, { status: 400 });
-    }
-    await deleteExpense(id, expenseId);
+    const expenseId = z.string().uuid().parse(searchParams.get('expense_id'));
+    await deleteExpense(tripId, expenseId, member.id);
     return NextResponse.json({ ok: true });
   } catch (err) {
     return handleApiError(err);

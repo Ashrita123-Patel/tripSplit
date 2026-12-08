@@ -111,4 +111,25 @@ export interface TripBundle {
   expenses: Expense[];
   settlement_payments: SettlementPayment[];
   storage_mode: 'supabase' | 'local';
+  current_member_id?: string | null;
+}
+
+export interface InvitePreview {
+  trip: Pick<
+    Trip,
+    | 'id'
+    | 'name'
+    | 'origin'
+    | 'destination'
+    | 'start_date'
+    | 'end_date'
+    | 'base_currency'
+    | 'join_code'
+    | 'status'
+    | 'is_demo'
+  >;
+  stop_names: string[];
+  member_count: number;
+  current_member: TripMember | null;
+  demo_members?: TripMember[];
 }

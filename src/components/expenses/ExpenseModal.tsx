@@ -269,14 +269,12 @@ export default function ExpenseModal({
               }))
             : undefined,
         notes: notes.trim(),
-        actor_member_id: currentMember?.id ?? null,
       };
 
       const res = await fetch(`/api/trips/${tripId}/expenses`, {
         method: editingExpense ? 'PATCH' : 'POST',
         headers: {
           'Content-Type': 'application/json',
-          ...(currentMember?.id ? { 'x-member-id': currentMember.id } : {}),
         },
         body: JSON.stringify(payload),
       });
