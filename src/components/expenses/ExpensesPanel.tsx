@@ -12,6 +12,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import type { CurrencyCode, Expense, ExpenseCategory, TripMember } from '@/types/trip';
+import { apiRequest, getErrorMessage } from '@/lib/api/client';
 import { formatMinorCurrency } from '@/lib/finance/currency';
 import { CATEGORY_META, CategoryIcon } from '@/components/ui/TravelModeBadge';
 import ExpenseModal from './ExpenseModal';
@@ -64,14 +65,13 @@ export default function ExpensesPanel({
   const handleDelete = async (expense: Expense) => {
     setDeletingId(expense.id);
     try {
-      const res = await fetch(`/api/trips/${tripId}/expenses?expense_id=${expense.id}`, {
+      await apiRequest(`/api/trips/${tripId}/expenses?expense_id=${expense.id}`, {
         method: 'DELETE',
+        fallbackError: 'Failed to delete expense',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to delete expense');
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Could not delete expense');
+      onError(getErrorMessage(err, 'Could not delete expense'));
     } finally {
       setDeletingId(null);
     }

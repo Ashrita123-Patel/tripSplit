@@ -10,28 +10,17 @@ import {
   Sparkles,
   Unlock,
 } from 'lucide-react';
-import {
-  Bar,
-  BarChart,
-  CartesianGrid,
-  Cell,
-  Legend,
-  Pie,
-  PieChart,
-  ResponsiveContainer,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import type {
   Expense,
   SettlementPayment,
   Trip,
   TripMember,
 } from '@/types/trip';
+import { apiRequest, getErrorMessage } from '@/lib/api/client';
 import { formatMinorCurrency, fromMinorUnits } from '@/lib/finance/currency';
 import { computeTripAnalytics } from '@/lib/finance/settlement';
 import { CATEGORY_META } from '@/components/ui/TravelModeBadge';
+import SettlementCharts from './SettlementCharts';
 
 interface SettlementDashboardProps {
   trip: Trip;
@@ -88,21 +77,17 @@ export default function SettlementDashboard({
     setTogglingTrip(true);
     try {
       const nextStatus = trip.status === 'active' ? 'closed' : 'active';
-      const res = await fetch(`/api/trips/${trip.id}`, {
+      await apiRequest(`/api/trips/${trip.id}`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
+        body: {
           status: nextStatus,
           expected_version: trip.version,
-        }),
+        },
+        fallbackError: 'Failed to update trip status',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update trip status');
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Could not change trip status');
+      onError(getErrorMessage(err, 'Could not change trip status'));
     } finally {
       setTogglingTrip(false);
     }
@@ -117,21 +102,19 @@ export default function SettlementDashboard({
     const key = `${fromId}__${toId}`;
     setBusyTransferKey(key);
     try {
-      const res = await fetch(`/api/trips/${trip.id}/settlements`, {
+      await apiRequest(`/api/trips/${trip.id}/settlements`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           from_member_id: fromId,
           to_member_id: toId,
           amount_minor: amountMinor,
           is_marked_paid: nextPaid,
-        }),
+        },
+        fallbackError: 'Failed to update settlement status',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update settlement status');
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Could not update payment status');
+      onError(getErrorMessage(err, 'Could not update payment status'));
     } finally {
       setBusyTransferKey(null);
     }
@@ -458,105 +441,12 @@ export default function SettlementDashboard({
 
       {/* Charts Grid */}
       {expenses.length > 0 && (
-        <div className="grid gap-6 lg:grid-cols-2">
-          {/* Category Breakdown */}
-          <div className="rounded-2xl border border-[#E6EFF3] bg-white p-5 shadow-[0_6px_20px_rgba(22,30,70,0.03)]">
-            <h3 className="text-base font-extrabold text-[#161E46]">Category-Wise Breakdown</h3>
-            <div className="mt-3 h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                  <Pie
-                    data={categoryChartData}
-                    dataKey="value"
-                    nameKey="name"
-                    cx="50%"
-                    cy="50%"
-                    innerRadius={55}
-                    outerRadius={88}
-                    paddingAngle={3}
-                  >
-                    {categoryChartData.map((entry) => (
-                      <Cell key={entry.name} fill={entry.color} />
-                    ))}
-                  </Pie>
-                  <Tooltip
-                    formatter={(val: unknown) =>
-                      `${formatMinorCurrency(Math.round(Number(val) * 100), currency)}`
-                    }
-                  />
-                  <Legend />
-                </PieChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          {/* Day-wise Spending Trend (Inspired by reference ice-blue bars + yellow highlight) */}
-          <div className="rounded-2xl border border-[#E6EFF3] bg-white p-5 shadow-[0_6px_20px_rgba(22,30,70,0.03)]">
-            <div className="flex items-center justify-between">
-              <h3 className="text-base font-extrabold text-[#161E46]">Day-Wise Spending Trend</h3>
-              <div className="flex items-center gap-3 text-[11px] font-semibold text-[#6D7593]">
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-2.5 w-2.5 rounded-full bg-[#FBE067]" /> Peak Day
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="h-2.5 w-2.5 rounded-full bg-[#D2F0F7]" /> Other Days
-                </span>
-              </div>
-            </div>
-            <div className="mt-3 h-64 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={dayChartData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#EEF5F8" vertical={false} />
-                  <XAxis dataKey="date" tick={{ fontSize: 12, fill: '#6D7593' }} axisLine={false} tickLine={false} />
-                  <YAxis tick={{ fontSize: 12, fill: '#6D7593' }} axisLine={false} tickLine={false} />
-                  <Tooltip
-                    formatter={(val: unknown) =>
-                      `${formatMinorCurrency(Math.round(Number(val) * 100), currency)}`
-                    }
-                  />
-                  <Bar dataKey="amount" name="Spend" radius={[8, 8, 8, 8]} maxBarSize={36}>
-                    {dayChartData.map((entry, idx) => {
-                      const maxVal = Math.max(...dayChartData.map((d) => d.amount));
-                      return (
-                        <Cell
-                          key={`${entry.date}-${idx}`}
-                          fill={entry.amount === maxVal ? '#FBE067' : '#D2F0F7'}
-                        />
-                      );
-                    })}
-                  </Bar>
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-
-          {/* Paid vs Consumed per Person */}
-          <div className="rounded-2xl border border-[#E6EFF3] bg-white p-5 shadow-[0_6px_20px_rgba(22,30,70,0.03)] lg:col-span-2">
-            <h3 className="text-base font-extrabold text-[#161E46]">
-              Who Paid vs. Actually Consumed
-            </h3>
-            <p className="text-xs text-[#6D7593]">
-              Compares each member’s out-of-pocket payments against their actual share of expenses.
-            </p>
-            <div className="mt-3 h-72 w-full">
-              <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={paidVsConsumedData}>
-                  <CartesianGrid strokeDasharray="3 3" stroke="#EEF5F8" vertical={false} />
-                  <XAxis dataKey="name" tick={{ fontSize: 12, fill: '#6D7593' }} axisLine={false} tickLine={false} />
-                  <YAxis tick={{ fontSize: 12, fill: '#6D7593' }} axisLine={false} tickLine={false} />
-                  <Tooltip
-                    formatter={(val: unknown) =>
-                      `${formatMinorCurrency(Math.round(Number(val) * 100), currency)}`
-                    }
-                  />
-                  <Legend />
-                  <Bar dataKey="Paid" fill="#1B9C99" radius={[8, 8, 0, 0]} maxBarSize={42} />
-                  <Bar dataKey="Consumed" fill="#FBE067" radius={[8, 8, 0, 0]} maxBarSize={42} />
-                </BarChart>
-              </ResponsiveContainer>
-            </div>
-          </div>
-        </div>
+        <SettlementCharts
+          currency={currency}
+          categoryChartData={categoryChartData}
+          dayChartData={dayChartData}
+          paidVsConsumedData={paidVsConsumedData}
+        />
       )}
     </div>
   );

@@ -18,8 +18,12 @@ export const CURRENCIES: Record<CurrencyCode, CurrencyInfo> = {
   JPY: { code: 'JPY', symbol: '¥', label: 'Japanese Yen (¥)', minorDigits: 0, locale: 'ja-JP' },
 };
 
+export function isCurrencyCode(value: string): value is CurrencyCode {
+  return Object.prototype.hasOwnProperty.call(CURRENCIES, value);
+}
+
 export function getCurrencyInfo(currency: string): CurrencyInfo {
-  return CURRENCIES[currency as CurrencyCode] ?? CURRENCIES.INR;
+  return isCurrencyCode(currency) ? CURRENCIES[currency] : CURRENCIES.INR;
 }
 
 /**

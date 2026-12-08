@@ -17,6 +17,7 @@ import type {
   Trip,
   TripMember,
 } from '@/types/trip';
+import { apiRequest, getErrorMessage } from '@/lib/api/client';
 import { formatMinorCurrency } from '@/lib/finance/currency';
 import { computeMemberBalances } from '@/lib/finance/settlement';
 
@@ -78,21 +79,19 @@ export default function MembersPanel({
     if (!newName.trim()) return;
     setAddingMember(true);
     try {
-      const res = await fetch(`/api/trips/${trip.id}/members`, {
+      await apiRequest(`/api/trips/${trip.id}/members`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           display_name: newName.trim(),
           joined_at: newJoinedAt ? new Date(newJoinedAt).toISOString() : undefined,
-        }),
+        },
+        fallbackError: 'Failed to add member',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to add member');
       setNewName('');
       setNewJoinedAt('');
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Could not add member');
+      onError(getErrorMessage(err, 'Could not add member'));
     } finally {
       setAddingMember(false);
     }
@@ -108,22 +107,18 @@ export default function MembersPanel({
   ) => {
     setBusyMemberId(memberId);
     try {
-      const res = await fetch(`/api/trips/${trip.id}/members`, {
+      await apiRequest(`/api/trips/${trip.id}/members`, {
         method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({
+        body: {
           member_id: memberId,
           ...patch,
-        }),
+        },
+        fallbackError: 'Failed to update member',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to update member');
       setLeavingTarget(null);
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Could not update member');
+      onError(getErrorMessage(err, 'Could not update member'));
     } finally {
       setBusyMemberId(null);
     }

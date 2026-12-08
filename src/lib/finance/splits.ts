@@ -51,7 +51,9 @@ export function computeEqualSplits(
 
   // Preserve original participant selection order in return value
   const byId = new Map(allocations.map((a) => [a.member_id, a]));
-  return uniqueIds.map((id) => byId.get(id)!);
+  return uniqueIds
+    .map((id) => byId.get(id))
+    .filter((allocation): allocation is SplitAllocation => allocation !== undefined);
 }
 
 /**

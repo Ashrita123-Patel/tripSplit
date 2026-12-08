@@ -15,7 +15,8 @@ import {
   Users,
   Wallet,
 } from 'lucide-react';
-import type { CurrencyCode, TravelMode, Trip } from '@/types/trip';
+import type { CurrencyCode, TravelMode, Trip, TripBundle } from '@/types/trip';
+import { apiRequest, getErrorMessage } from '@/lib/api/client';
 import { CURRENCIES } from '@/lib/finance/currency';
 import { DEMO_TRIP_ID } from '@/lib/db/demoSeed';
 import CuteTripPoster from '@/components/ui/CuteTripPoster';
@@ -48,13 +49,14 @@ export default function HomePage() {
     setLoading(true);
     setError(null);
     try {
-      const res = await fetch('/api/trips', { cache: 'no-store' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load trips');
+      const data = await apiRequest<{ trips?: Trip[]; storage_mode?: 'supabase' | 'local' }>(
+        '/api/trips',
+        { fallbackError: 'Failed to load trips' }
+      );
       setTrips(data.trips ?? []);
       setStorageMode(data.storage_mode ?? 'local');
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to load trips');
+      setError(getErrorMessage(err, 'Unable to load trips'));
     } finally {
       setLoading(false);
     }
@@ -64,15 +66,16 @@ export default function HomePage() {
     let active = true;
     (async () => {
       try {
-        const res = await fetch('/api/trips', { cache: 'no-store' });
-        const data = await res.json();
+        const data = await apiRequest<{ trips?: Trip[]; storage_mode?: 'supabase' | 'local' }>(
+          '/api/trips',
+          { fallbackError: 'Failed to load trips' }
+        );
         if (!active) return;
-        if (!res.ok) throw new Error(data.error || 'Failed to load trips');
         setTrips(data.trips ?? []);
         setStorageMode(data.storage_mode ?? 'local');
       } catch (err) {
         if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load trips');
+        setError(getErrorMessage(err, 'Unable to load trips'));
       } finally {
         if (active) setLoading(false);
       }
@@ -87,10 +90,9 @@ export default function HomePage() {
     setCreating(true);
     setError(null);
     try {
-      const res = await fetch('/api/trips', {
+      const data = await apiRequest<{ bundle: TripBundle }>('/api/trips', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           name: tripName.trim(),
           origin: origin.trim(),
           destination: destination.trim(),
@@ -99,15 +101,14 @@ export default function HomePage() {
           base_currency: currency,
           creator_name: creatorName.trim(),
           initial_travel_mode: travelMode,
-        }),
+        },
+        fallbackError: 'Failed to create trip',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to create trip');
 
       const createdTripId = data.bundle.trip.id;
       router.push(`/trip/${createdTripId}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not create trip');
+      setError(getErrorMessage(err, 'Could not create trip'));
     } finally {
       setCreating(false);
     }
@@ -124,12 +125,13 @@ export default function HomePage() {
     setResettingDemo(true);
     setError(null);
     try {
-      const res = await fetch('/api/demo/reset', { method: 'POST' });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to reset demo');
+      await apiRequest('/api/demo/reset', {
+        method: 'POST',
+        fallbackError: 'Failed to reset demo',
+      });
       await loadTrips();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not reset demo');
+      setError(getErrorMessage(err, 'Could not reset demo'));
     } finally {
       setResettingDemo(false);
     }

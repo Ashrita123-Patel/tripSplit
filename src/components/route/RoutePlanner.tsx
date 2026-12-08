@@ -10,11 +10,13 @@ import {
   Plus,
   Sparkles,
   Trash2,
-  X,
 } from 'lucide-react';
 import type { TravelMode, TripStop } from '@/types/trip';
+import { apiRequest, getErrorMessage } from '@/lib/api/client';
+import { formatShortDateTime, fromLocalDateTimeInput, toLocalDateTimeInput } from '@/lib/date/datetime';
 import { estimateLegSummary } from '@/lib/geo/stops';
 import { TRAVEL_MODE_META, TravelModeIcon } from '@/components/ui/TravelModeBadge';
+import StopModal from './StopModal';
 
 const ALL_MODES: TravelMode[] = ['car', 'bus', 'train', 'flight', 'bike', 'walking'];
 
@@ -35,20 +37,11 @@ interface StopSuggestion {
 }
 
 function formatDateTimeShort(iso: string | null): string {
-  if (!iso) return 'Not set';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString('en-IN', {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-  });
+  return formatShortDateTime(iso, 'Not set');
 }
 
 function toDatetimeLocal(iso: string | null): string {
-  if (!iso) return '';
-  return iso.slice(0, 16);
+  return iso ? toLocalDateTimeInput(iso) : '';
 }
 
 function formatDuration(mins: number | null): string {
@@ -128,14 +121,13 @@ export default function RoutePlanner({
 
     try {
       const computedDur = computeDuration(arrivalAt, departureAt, durationMins);
-      const arrivalIso = arrivalAt ? new Date(arrivalAt).toISOString() : null;
-      const departureIso = departureAt ? new Date(departureAt).toISOString() : null;
+      const arrivalIso = fromLocalDateTimeInput(arrivalAt);
+      const departureIso = fromLocalDateTimeInput(departureAt);
 
       if (editingStop) {
-        const res = await fetch(`/api/trips/${tripId}/stops`, {
+        await apiRequest(`/api/trips/${tripId}/stops`, {
           method: 'PATCH',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+          body: {
             action: 'update',
             stop_id: editingStop.id,
             name: stopName.trim(),
@@ -145,15 +137,13 @@ export default function RoutePlanner({
             duration_minutes: computedDur,
             notes: notes.trim(),
             expected_version: editingStop.version,
-          }),
+          },
+          fallbackError: 'Failed to update stop',
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to update stop');
       } else if (insertModalIndex !== null) {
-        const res = await fetch(`/api/trips/${tripId}/stops`, {
+        await apiRequest(`/api/trips/${tripId}/stops`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
+          body: {
             name: stopName.trim(),
             insert_index: insertModalIndex,
             travel_mode_from_prev: insertModalIndex === 0 ? null : travelMode,
@@ -161,16 +151,15 @@ export default function RoutePlanner({
             departure_at: departureIso,
             duration_minutes: computedDur,
             notes: notes.trim(),
-          }),
+          },
+          fallbackError: 'Failed to insert stop',
         });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || 'Failed to insert stop');
       }
 
       closeModal();
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Could not save stop');
+      onError(getErrorMessage(err, 'Could not save stop'));
       await onRefresh();
     } finally {
       setBusyId(null);
@@ -180,21 +169,19 @@ export default function RoutePlanner({
   const handleModeChange = async (stop: TripStop, newMode: TravelMode) => {
     setBusyId(stop.id);
     try {
-      const res = await fetch(`/api/trips/${tripId}/stops`, {
+      await apiRequest(`/api/trips/${tripId}/stops`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           action: 'update',
           stop_id: stop.id,
           travel_mode_from_prev: newMode,
           expected_version: stop.version,
-        }),
+        },
+        fallbackError: 'Failed to change travel mode',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to change travel mode');
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Failed to update travel mode');
+      onError(getErrorMessage(err, 'Failed to update travel mode'));
       await onRefresh();
     } finally {
       setBusyId(null);
@@ -210,19 +197,17 @@ export default function RoutePlanner({
 
     setBusyId(moved.id);
     try {
-      const res = await fetch(`/api/trips/${tripId}/stops`, {
+      await apiRequest(`/api/trips/${tripId}/stops`, {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           action: 'reorder',
           ordered_ids: ordered.map((s) => s.id),
-        }),
+        },
+        fallbackError: 'Failed to reorder stops',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to reorder stops');
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Could not reorder stops');
+      onError(getErrorMessage(err, 'Could not reorder stops'));
     } finally {
       setBusyId(null);
     }
@@ -235,14 +220,13 @@ export default function RoutePlanner({
     }
     setBusyId(stop.id);
     try {
-      const res = await fetch(`/api/trips/${tripId}/stops?stop_id=${stop.id}`, {
+      await apiRequest(`/api/trips/${tripId}/stops?stop_id=${stop.id}`, {
         method: 'DELETE',
+        fallbackError: 'Failed to remove stop',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to remove stop');
       await onRefresh();
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Could not remove stop');
+      onError(getErrorMessage(err, 'Could not remove stop'));
     } finally {
       setBusyId(null);
     }
@@ -251,16 +235,14 @@ export default function RoutePlanner({
   const handleFetchSuggestions = async (stop: TripStop) => {
     setLoadingSuggestionId(stop.id);
     try {
-      const res = await fetch('/api/suggestions', {
+      const data = await apiRequest<StopSuggestion>('/api/suggestions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ stop_name: stop.name }),
+        body: { stop_name: stop.name },
+        fallbackError: 'Failed to load suggestions',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to load suggestions');
       setSuggestionsByStop((prev) => ({ ...prev, [stop.id]: data }));
     } catch (err) {
-      onError(err instanceof Error ? err.message : 'Suggestions unavailable right now');
+      onError(getErrorMessage(err, 'Suggestions unavailable right now'));
     } finally {
       setLoadingSuggestionId(null);
     }
@@ -498,158 +480,27 @@ export default function RoutePlanner({
 
       {/* Insert / Edit Stop Modal */}
       {(insertModalIndex !== null || editingStop !== null) && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
-          <div className="w-full max-w-lg rounded-2xl bg-white p-6 shadow-xl">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <h3 className="text-lg font-bold text-slate-900">
-                {editingStop ? `Edit Stop: ${editingStop.name}` : 'Add Route Stop'}
-              </h3>
-              <button
-                type="button"
-                onClick={closeModal}
-                className="rounded-lg p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
-              >
-                <X className="h-5 w-5" />
-              </button>
-            </div>
-
-            <form onSubmit={handleSaveStop} className="mt-4 space-y-4">
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-600">
-                  Stop / City Name *
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={stopName}
-                  onChange={(e) => setStopName(e.target.value)}
-                  placeholder="e.g., Ajmer"
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none focus:ring-2 focus:ring-indigo-100"
-                />
-              </div>
-
-              {!editingStop && insertModalIndex !== null && stops.length >= 2 && (
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wide text-[#6D7593]">
-                    Where to Add
-                  </label>
-                  <select
-                    value={insertModalIndex}
-                    onChange={(e) => setInsertModalIndex(Number(e.target.value))}
-                    className="mt-1 w-full rounded-xl border border-[#D9E7ED] bg-white px-3 py-2 text-sm text-[#161E46] focus:border-[#1B9C99] focus:outline-none"
-                  >
-                    {stops.slice(1).map((nextStop, i) => {
-                      const insertAt = i + 1;
-                      const prevStop = stops[i];
-                      return (
-                        <option key={nextStop.id} value={insertAt}>
-                          Between {prevStop.name} → {nextStop.name} (keeps {stops[stops.length - 1].name} as destination)
-                        </option>
-                      );
-                    })}
-                    <option value={stops.length}>
-                      At the end (make this the new Destination)
-                    </option>
-                  </select>
-                </div>
-              )}
-
-              {(editingStop ? editingStop.order_index > 0 : (insertModalIndex ?? 1) > 0) && (
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wide text-slate-600">
-                    Travel Mode from Previous Stop
-                  </label>
-                  <div className="mt-1.5 grid grid-cols-3 gap-2">
-                    {ALL_MODES.map((m) => (
-                      <button
-                        key={m}
-                        type="button"
-                        onClick={() => setTravelMode(m)}
-                        className={`flex items-center gap-1.5 rounded-xl border px-2.5 py-2 text-xs font-bold transition ${
-                          travelMode === m
-                            ? 'border-[#1B9C99] bg-[#DFF4F2] text-[#15827F]'
-                            : 'border-[#E6EFF3] bg-white text-[#6D7593] hover:bg-[#F5FAFC]'
-                        }`}
-                      >
-                        <TravelModeIcon mode={m} className="h-3.5 w-3.5" />
-                        <span>{TRAVEL_MODE_META[m].label}</span>
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              )}
-
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wide text-slate-600">
-                    Planned Arrival
-                  </label>
-                  <input
-                    type="datetime-local"
-                    value={arrivalAt}
-                    onChange={(e) => setArrivalAt(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wide text-slate-600">
-                    Planned Departure
-                  </label>
-                  <input
-                    type="datetime-local"
-                    value={departureAt}
-                    onChange={(e) => setDepartureAt(e.target.value)}
-                    className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-600">
-                  Stay Duration (minutes, optional — auto-calculated if arrival & departure set)
-                </label>
-                <input
-                  type="number"
-                  min={0}
-                  value={durationMins}
-                  onChange={(e) => setDurationMins(e.target.value)}
-                  placeholder="e.g., 180"
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-semibold uppercase tracking-wide text-slate-600">
-                  Stop Notes
-                </label>
-                <textarea
-                  rows={2}
-                  value={notes}
-                  onChange={(e) => setNotes(e.target.value)}
-                  placeholder="Hotel check-in details, meeting point, must-see spots…"
-                  className="mt-1 w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-indigo-500 focus:outline-none"
-                />
-              </div>
-
-              <div className="flex justify-end gap-2 pt-2">
-                <button
-                  type="button"
-                  onClick={closeModal}
-                  className="rounded-xl border border-slate-300 px-4 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-50"
-                >
-                  Cancel
-                </button>
-                <button
-                  type="submit"
-                  disabled={busyId !== null}
-                  className="rounded-full bg-[#1B9C99] px-5 py-2 text-sm font-bold text-white hover:bg-[#15827F] disabled:opacity-50"
-                >
-                  {busyId ? 'Saving…' : editingStop ? 'Save Changes' : 'Add Stop'}
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+        <StopModal
+          editingStop={editingStop}
+          insertModalIndex={insertModalIndex}
+          stops={stops}
+          stopName={stopName}
+          travelMode={travelMode}
+          arrivalAt={arrivalAt}
+          departureAt={departureAt}
+          durationMins={durationMins}
+          notes={notes}
+          busy={busyId !== null}
+          onStopNameChange={setStopName}
+          onInsertIndexChange={setInsertModalIndex}
+          onTravelModeChange={setTravelMode}
+          onArrivalAtChange={setArrivalAt}
+          onDepartureAtChange={setDepartureAt}
+          onDurationMinsChange={setDurationMins}
+          onNotesChange={setNotes}
+          onClose={closeModal}
+          onSubmit={handleSaveStop}
+        />
       )}
     </div>
   );

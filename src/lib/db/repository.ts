@@ -3,6 +3,7 @@ import type {
   CurrencyCode,
   Expense,
   ExpenseCategory,
+  ExpenseSplit,
   InvitePreview,
   MemberRole,
   MemberStatus,
@@ -136,7 +137,7 @@ async function fetchTripBundleUnchecked(tripId: string): Promise<TripBundle> {
 
   const rawExpenses = (expensesRes.data ?? []) as Array<Omit<Expense, 'splits'>>;
   const expenseIds = rawExpenses.map((e) => e.id);
-  const splitsByExpense = new Map<string, Expense['splits']>();
+  const splitsByExpense = new Map<string, ExpenseSplit[]>();
 
   if (expenseIds.length > 0) {
     const { data: splitsData, error: splitsErr } = await supabase
@@ -145,7 +146,7 @@ async function fetchTripBundleUnchecked(tripId: string): Promise<TripBundle> {
       .in('expense_id', expenseIds);
     if (splitsErr) throwSupabaseError(splitsErr);
 
-    for (const sp of splitsData ?? []) {
+    for (const sp of (splitsData ?? []) as ExpenseSplit[]) {
       const list = splitsByExpense.get(sp.expense_id) ?? [];
       list.push(sp);
       splitsByExpense.set(sp.expense_id, list);
@@ -465,10 +466,10 @@ export async function getAuthorizedTripBundle(
   };
 }
 
-export async function assertTripMember(
+async function assertTripMemberWithBundle(
   tripId: string,
   actorMemberId?: string | null
-): Promise<TripMember> {
+): Promise<{ member: TripMember; bundle: TripBundle }> {
   if (!actorMemberId) {
     throw new UnauthorizedError('Valid trip membership session required.');
   }
@@ -477,6 +478,25 @@ export async function assertTripMember(
   if (!member) {
     throw new ForbiddenError('You are not a member of this trip.');
   }
+  return { member, bundle };
+}
+
+async function assertAdminMemberWithBundle(
+  tripId: string,
+  actorMemberId?: string | null
+): Promise<{ member: TripMember; bundle: TripBundle }> {
+  const result = await assertTripMemberWithBundle(tripId, actorMemberId);
+  if (result.member.role !== 'admin' || result.member.status !== 'active') {
+    throw new ForbiddenError('Only an active Trip Admin can perform this action.');
+  }
+  return result;
+}
+
+export async function assertTripMember(
+  tripId: string,
+  actorMemberId?: string | null
+): Promise<TripMember> {
+  const { member } = await assertTripMemberWithBundle(tripId, actorMemberId);
   return member;
 }
 
@@ -484,10 +504,7 @@ export async function assertAdminMember(
   tripId: string,
   actorMemberId?: string | null
 ): Promise<TripMember> {
-  const member = await assertTripMember(tripId, actorMemberId);
-  if (member.role !== 'admin' || member.status !== 'active') {
-    throw new ForbiddenError('Only an active Trip Admin can perform this action.');
-  }
+  const { member } = await assertAdminMemberWithBundle(tripId, actorMemberId);
   return member;
 }
 
@@ -854,9 +871,7 @@ export async function updateMember(
     actor_member_id?: string | null;
   }
 ): Promise<TripMember> {
-  await assertAdminMember(tripId, input.actor_member_id);
-
-  const bundle = await fetchTripBundleUnchecked(tripId);
+  const { bundle } = await assertAdminMemberWithBundle(tripId, input.actor_member_id);
   if (bundle.trip.status === 'closed') {
     throw new AppError('Reopen the trip before modifying member roles or status.', 400, 'TRIP_CLOSED');
   }
@@ -935,8 +950,7 @@ export async function insertStop(
     actor_member_id?: string | null;
   }
 ): Promise<TripStop[]> {
-  await assertTripMember(tripId, input.actor_member_id);
-  const currentBundle = await fetchTripBundleUnchecked(tripId);
+  const { bundle: currentBundle } = await assertTripMemberWithBundle(tripId, input.actor_member_id);
   if (currentBundle.trip.status === 'closed') {
     throw new AppError('Reopen the trip before modifying route stops.', 400, 'TRIP_CLOSED');
   }
@@ -999,6 +1013,51 @@ export async function insertStop(
   return bundle.stops;
 }
 
+function buildStopUpdateFields(
+  current: Pick<
+    TripStop,
+    | 'order_index'
+    | 'name'
+    | 'travel_mode_from_prev'
+    | 'arrival_at'
+    | 'departure_at'
+    | 'duration_minutes'
+    | 'notes'
+    | 'lat'
+    | 'lng'
+    | 'version'
+  >,
+  input: {
+    name?: string;
+    travel_mode_from_prev?: TravelMode | null;
+    arrival_at?: string | null;
+    departure_at?: string | null;
+    duration_minutes?: number | null;
+    notes?: string;
+  },
+  geo: { lat: number; lng: number } | null,
+  now: string
+) {
+  return {
+    name: input.name?.trim() ?? current.name,
+    travel_mode_from_prev:
+      current.order_index === 0
+        ? null
+        : input.travel_mode_from_prev !== undefined
+          ? input.travel_mode_from_prev
+          : current.travel_mode_from_prev,
+    arrival_at: input.arrival_at !== undefined ? input.arrival_at : current.arrival_at,
+    departure_at: input.departure_at !== undefined ? input.departure_at : current.departure_at,
+    duration_minutes:
+      input.duration_minutes !== undefined ? input.duration_minutes : current.duration_minutes,
+    notes: input.notes !== undefined ? input.notes : current.notes,
+    lat: geo ? geo.lat : current.lat,
+    lng: geo ? geo.lng : current.lng,
+    version: current.version + 1,
+    updated_at: now,
+  };
+}
+
 export async function updateStop(
   tripId: string,
   stopId: string,
@@ -1013,8 +1072,7 @@ export async function updateStop(
     actor_member_id?: string | null;
   }
 ): Promise<TripStop> {
-  await assertTripMember(tripId, input.actor_member_id);
-  const currentBundle = await fetchTripBundleUnchecked(tripId);
+  const { bundle: currentBundle } = await assertTripMemberWithBundle(tripId, input.actor_member_id);
   if (currentBundle.trip.status === 'closed') {
     throw new AppError('Reopen the trip before modifying route stops.', 400, 'TRIP_CLOSED');
   }
@@ -1035,22 +1093,7 @@ export async function updateStop(
 
     const updated: TripStop = {
       ...current,
-      name: input.name?.trim() ?? current.name,
-      travel_mode_from_prev:
-        current.order_index === 0
-          ? null
-          : input.travel_mode_from_prev !== undefined
-            ? input.travel_mode_from_prev
-            : current.travel_mode_from_prev,
-      arrival_at: input.arrival_at !== undefined ? input.arrival_at : current.arrival_at,
-      departure_at: input.departure_at !== undefined ? input.departure_at : current.departure_at,
-      duration_minutes:
-        input.duration_minutes !== undefined ? input.duration_minutes : current.duration_minutes,
-      notes: input.notes !== undefined ? input.notes : current.notes,
-      lat: geo ? geo.lat : current.lat,
-      lng: geo ? geo.lng : current.lng,
-      version: current.version + 1,
-      updated_at: now,
+      ...buildStopUpdateFields(current, input, geo, now),
     };
     db.stops[idx] = updated;
     persistLocalDb(db);
@@ -1072,24 +1115,7 @@ export async function updateStop(
 
   const { data: updated, error: uErr } = await supabase
     .from('trip_stops')
-    .update({
-      name: input.name?.trim() ?? current.name,
-      travel_mode_from_prev:
-        current.order_index === 0
-          ? null
-          : input.travel_mode_from_prev !== undefined
-            ? input.travel_mode_from_prev
-            : current.travel_mode_from_prev,
-      arrival_at: input.arrival_at !== undefined ? input.arrival_at : current.arrival_at,
-      departure_at: input.departure_at !== undefined ? input.departure_at : current.departure_at,
-      duration_minutes:
-        input.duration_minutes !== undefined ? input.duration_minutes : current.duration_minutes,
-      notes: input.notes !== undefined ? input.notes : current.notes,
-      lat: geo ? geo.lat : current.lat,
-      lng: geo ? geo.lng : current.lng,
-      version: current.version + 1,
-      updated_at: now,
-    })
+    .update(buildStopUpdateFields(current as TripStop, input, geo, now))
     .eq('id', stopId)
     .eq('trip_id', tripId)
     .eq('version', current.version)
@@ -1106,8 +1132,7 @@ export async function reorderStops(
   orderedIds: string[],
   actorMemberId?: string | null
 ): Promise<TripStop[]> {
-  await assertTripMember(tripId, actorMemberId);
-  const currentBundle = await fetchTripBundleUnchecked(tripId);
+  const { bundle: currentBundle } = await assertTripMemberWithBundle(tripId, actorMemberId);
   if (currentBundle.trip.status === 'closed') {
     throw new AppError('Reopen the trip before modifying route stops.', 400, 'TRIP_CLOSED');
   }
@@ -1154,8 +1179,7 @@ export async function deleteStop(
   stopId: string,
   actorMemberId?: string | null
 ): Promise<TripStop[]> {
-  await assertTripMember(tripId, actorMemberId);
-  const currentBundle = await fetchTripBundleUnchecked(tripId);
+  const { bundle: currentBundle } = await assertTripMemberWithBundle(tripId, actorMemberId);
   if (currentBundle.trip.status === 'closed') {
     throw new AppError('Reopen the trip before modifying route stops.', 400, 'TRIP_CLOSED');
   }
@@ -1253,34 +1277,24 @@ function validateExpenseParticipantsAndEligibility(params: {
   };
 }
 
-export async function createExpense(
-  tripId: string,
+async function prepareExpenseAllocations(
+  members: TripMember[],
+  actor: TripMember,
   input: {
-    title: string;
     amount_minor: number;
-    category: ExpenseCategory;
     expense_at: string;
     paid_by_member_id: string;
     split_type: SplitType;
-    is_fixed_upfront?: boolean;
     admin_override_eligibility?: boolean;
     participant_ids?: string[];
     exact_shares?: Array<{ member_id: string; share_minor: number; is_explicit_override?: boolean }>;
     override_member_ids?: string[];
-    notes?: string;
-    created_by_member_id?: string | null;
   }
-): Promise<Expense> {
-  const actor = await assertTripMember(tripId, input.created_by_member_id);
-  const bundle = await fetchTripBundleUnchecked(tripId);
-  if (bundle.trip.status === 'closed') {
-    throw new AppError('Reopen the trip before adding expenses.', 400, 'TRIP_CLOSED');
-  }
-
+) {
   const resolvedParticipants =
     input.split_type === 'equal'
       ? await resolveEqualParticipantIds(
-          bundle.members,
+          members,
           input.participant_ids,
           input.expense_at,
           input.paid_by_member_id
@@ -1292,7 +1306,7 @@ export async function createExpense(
   }
 
   const { overrideSet, hasOverride } = validateExpenseParticipantsAndEligibility({
-    members: bundle.members,
+    members,
     actor,
     paidByMemberId: input.paid_by_member_id,
     expenseAt: input.expense_at,
@@ -1313,6 +1327,37 @@ export async function createExpense(
     })),
     overrideMemberIds: overrideSet,
   });
+
+  return { allocations, hasOverride };
+}
+
+export async function createExpense(
+  tripId: string,
+  input: {
+    title: string;
+    amount_minor: number;
+    category: ExpenseCategory;
+    expense_at: string;
+    paid_by_member_id: string;
+    split_type: SplitType;
+    is_fixed_upfront?: boolean;
+    admin_override_eligibility?: boolean;
+    participant_ids?: string[];
+    exact_shares?: Array<{ member_id: string; share_minor: number; is_explicit_override?: boolean }>;
+    override_member_ids?: string[];
+    notes?: string;
+    created_by_member_id?: string | null;
+  }
+): Promise<Expense> {
+  const { member: actor, bundle } = await assertTripMemberWithBundle(
+    tripId,
+    input.created_by_member_id
+  );
+  if (bundle.trip.status === 'closed') {
+    throw new AppError('Reopen the trip before adding expenses.', 400, 'TRIP_CLOSED');
+  }
+
+  const { allocations, hasOverride } = await prepareExpenseAllocations(bundle.members, actor, input);
 
   const expenseId = crypto.randomUUID();
   const now = new Date().toISOString();
@@ -1404,49 +1449,13 @@ export async function updateExpense(
     actor_member_id?: string | null;
   }
 ): Promise<Expense> {
-  const actor = await assertTripMember(tripId, input.actor_member_id);
-  const bundle = await fetchTripBundleUnchecked(tripId);
+  const { member: actor, bundle } = await assertTripMemberWithBundle(tripId, input.actor_member_id);
   if (bundle.trip.status === 'closed') {
     throw new AppError('Reopen the trip before editing expenses.', 400, 'TRIP_CLOSED');
   }
 
-  const resolvedParticipants =
-    input.split_type === 'equal'
-      ? await resolveEqualParticipantIds(
-          bundle.members,
-          input.participant_ids,
-          input.expense_at,
-          input.paid_by_member_id
-        )
-      : input.participant_ids;
-
-  if (input.admin_override_eligibility && actor.role !== 'admin') {
-    throw new ForbiddenError('Only a Trip Admin can enable eligibility overrides.');
-  }
-
-  const { overrideSet, hasOverride } = validateExpenseParticipantsAndEligibility({
-    members: bundle.members,
-    actor,
-    paidByMemberId: input.paid_by_member_id,
-    expenseAt: input.expense_at,
-    splitType: input.split_type,
-    participantIds: resolvedParticipants,
-    exactShares: input.exact_shares,
-    overrideMemberIds: input.override_member_ids,
-  });
-
   const now = new Date().toISOString();
-  const allocations = buildSplits({
-    splitType: input.split_type,
-    amountMinor: input.amount_minor,
-    paidByMemberId: input.paid_by_member_id,
-    participantIds: resolvedParticipants,
-    exactShares: input.exact_shares?.map((s) => ({
-      ...s,
-      is_explicit_override: overrideSet.has(s.member_id) || Boolean(s.is_explicit_override),
-    })),
-    overrideMemberIds: overrideSet,
-  });
+  const { allocations, hasOverride } = await prepareExpenseAllocations(bundle.members, actor, input);
 
   const supabase = getServerSupabaseClient();
   if (!supabase) {
@@ -1551,8 +1560,7 @@ export async function deleteExpense(
   expenseId: string,
   actorMemberId?: string | null
 ): Promise<void> {
-  await assertTripMember(tripId, actorMemberId);
-  const bundle = await fetchTripBundleUnchecked(tripId);
+  const { bundle } = await assertTripMemberWithBundle(tripId, actorMemberId);
   if (bundle.trip.status === 'closed') {
     throw new AppError('Reopen the trip before deleting expenses.', 400, 'TRIP_CLOSED');
   }
@@ -1587,8 +1595,7 @@ export async function toggleSettlementPaid(
     actor_member_id?: string | null;
   }
 ): Promise<SettlementPayment> {
-  await assertTripMember(tripId, input.actor_member_id);
-  const bundle = await fetchTripBundleUnchecked(tripId);
+  const { bundle } = await assertTripMemberWithBundle(tripId, input.actor_member_id);
 
   if (input.from_member_id === input.to_member_id) {
     throw new AppError('Payer and recipient must be different trip members.', 400, 'VALIDATION_ERROR');

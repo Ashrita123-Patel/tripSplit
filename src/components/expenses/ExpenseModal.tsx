@@ -9,6 +9,8 @@ import type {
   SplitType,
   TripMember,
 } from '@/types/trip';
+import { apiRequest, getErrorMessage } from '@/lib/api/client';
+import { toLocalDateTimeInput } from '@/lib/date/datetime';
 import {
   formatMinorCurrency,
   fromMinorUnits,
@@ -16,27 +18,21 @@ import {
   toMinorUnits,
 } from '@/lib/finance/currency';
 import { getAutoSplitMemberIds, isMemberEligibleForExpense } from '@/lib/finance/eligibility';
-
-function toLocalDateTimeInput(date: Date): string {
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
+import { computeEqualSplits } from '@/lib/finance/splits';
+import { CATEGORY_META, CategoryIcon } from '@/components/ui/TravelModeBadge';
 
 function getInitialExpenseDateTime(defaultDate: string, editingIso?: string): string {
   if (editingIso) {
-    const parsed = new Date(editingIso);
-    return Number.isNaN(parsed.getTime()) ? editingIso.slice(0, 16) : toLocalDateTimeInput(parsed);
+    return toLocalDateTimeInput(editingIso);
   }
   const now = new Date();
   const pad = (n: number) => String(n).padStart(2, '0');
   const todayLocal = `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
   if (todayLocal === defaultDate) {
-    return toLocalDateTimeInput(now);
+    return toLocalDateTimeInput();
   }
   return `${defaultDate}T18:00`;
 }
-import { computeEqualSplits } from '@/lib/finance/splits';
-import { CATEGORY_META, CategoryIcon } from '@/components/ui/TravelModeBadge';
 
 const CATEGORIES: ExpenseCategory[] = [
   'stay',
@@ -271,23 +267,16 @@ export default function ExpenseModal({
         notes: notes.trim(),
       };
 
-      const res = await fetch(`/api/trips/${tripId}/expenses`, {
+      await apiRequest(`/api/trips/${tripId}/expenses`, {
         method: editingExpense ? 'PATCH' : 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(payload),
+        body: payload,
+        fallbackError: 'Failed to save expense',
       });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.error || 'Failed to save expense');
-      }
 
       await onSaved();
       onClose();
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Could not save expense';
+      const msg = getErrorMessage(err, 'Could not save expense');
       setFormError(msg);
       onError(msg);
     } finally {

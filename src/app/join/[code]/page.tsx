@@ -6,6 +6,7 @@ import Image from 'next/image';
 import Link from 'next/link';
 import { ArrowLeft, Calendar, MapPin, UserPlus, Users } from 'lucide-react';
 import type { InvitePreview } from '@/types/trip';
+import { apiRequest, getErrorMessage } from '@/lib/api/client';
 
 export default function JoinTripPage({
   params,
@@ -27,16 +28,14 @@ export default function JoinTripPage({
     let active = true;
     (async () => {
       try {
-        const res = await fetch(`/api/trips?code=${encodeURIComponent(code)}`, {
-          cache: 'no-store',
+        const data = await apiRequest<InvitePreview>(`/api/trips?code=${encodeURIComponent(code)}`, {
+          fallbackError: 'Trip not found',
         });
-        const data = await res.json();
         if (!active) return;
-        if (!res.ok) throw new Error(data.error || 'Trip not found');
         setPreview(data);
       } catch (err) {
         if (!active) return;
-        setError(err instanceof Error ? err.message : 'Unable to load invite');
+        setError(getErrorMessage(err, 'Unable to load invite'));
       } finally {
         if (active) setLoading(false);
       }
@@ -52,20 +51,18 @@ export default function JoinTripPage({
     setJoining(true);
     setError(null);
     try {
-      const res = await fetch(`/api/trips/${preview.trip.id}/members`, {
+      await apiRequest(`/api/trips/${preview.trip.id}/members`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
+        body: {
           display_name: displayName.trim(),
           joined_at: customJoinTime ? new Date(customJoinTime).toISOString() : undefined,
-        }),
+        },
+        fallbackError: 'Could not join trip',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not join trip');
 
       router.push(`/trip/${preview.trip.id}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not join trip');
+      setError(getErrorMessage(err, 'Could not join trip'));
     } finally {
       setJoining(false);
     }
@@ -76,16 +73,14 @@ export default function JoinTripPage({
     setJoining(true);
     setError(null);
     try {
-      const res = await fetch('/api/demo/act-as', {
+      await apiRequest('/api/demo/act-as', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trip_id: preview.trip.id, member_id: memberId }),
+        body: { trip_id: preview.trip.id, member_id: memberId },
+        fallbackError: 'Could not open demo trip',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not open demo trip');
       router.push(`/trip/${preview.trip.id}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not open demo trip');
+      setError(getErrorMessage(err, 'Could not open demo trip'));
     } finally {
       setJoining(false);
     }

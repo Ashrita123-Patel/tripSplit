@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import type { RealtimeChannel } from '@supabase/supabase-js';
 import type { TripBundle, TripMember } from '@/types/trip';
+import { ApiClientError, apiRequest, getErrorMessage } from '@/lib/api/client';
 import { getBrowserSupabaseClient } from '@/lib/supabase/client';
 import { formatMinorCurrency } from '@/lib/finance/currency';
 import { computeMemberBalances } from '@/lib/finance/settlement';
@@ -80,19 +81,19 @@ export default function TripWorkspacePage({
     async (silent = false) => {
       if (!silent) setRefreshing(true);
       try {
-        const res = await fetch(`/api/trips/${id}`, { cache: 'no-store' });
-        const data = (await res.json()) as TripBundle & { error?: string };
-        if (res.status === 401 || res.status === 403) {
-          setAuthRequired(true);
-          setBundle(null);
-          setErrorBanner(data.error || 'Please join this trip first.');
-          return;
-        }
-        if (!res.ok) throw new Error(data.error || 'Failed to load trip');
+        const data = await apiRequest<TripBundle>(`/api/trips/${id}`, {
+          fallbackError: 'Failed to load trip',
+        });
         setAuthRequired(false);
         setBundle(data);
       } catch (err) {
-        setErrorBanner(err instanceof Error ? err.message : 'Unable to load trip');
+        if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
+          setAuthRequired(true);
+          setBundle(null);
+          setErrorBanner(err.message || 'Please join this trip first.');
+          return;
+        }
+        setErrorBanner(getErrorMessage(err, 'Unable to load trip'));
       } finally {
         setLoading(false);
         setRefreshing(false);
@@ -116,20 +117,20 @@ export default function TripWorkspacePage({
     let active = true;
     (async () => {
       try {
-        const res = await fetch(`/api/trips/${id}`, { cache: 'no-store' });
-        const data = (await res.json()) as TripBundle & { error?: string };
+        const data = await apiRequest<TripBundle>(`/api/trips/${id}`, {
+          fallbackError: 'Failed to load trip',
+        });
         if (!active) return;
-        if (res.status === 401 || res.status === 403) {
-          setAuthRequired(true);
-          setErrorBanner(data.error || 'Please join this trip first.');
-          return;
-        }
-        if (!res.ok) throw new Error(data.error || 'Failed to load trip');
         setAuthRequired(false);
         setBundle(data);
       } catch (err) {
         if (!active) return;
-        setErrorBanner(err instanceof Error ? err.message : 'Unable to load trip');
+        if (err instanceof ApiClientError && (err.status === 401 || err.status === 403)) {
+          setAuthRequired(true);
+          setErrorBanner(err.message || 'Please join this trip first.');
+          return;
+        }
+        setErrorBanner(getErrorMessage(err, 'Unable to load trip'));
       } finally {
         if (active) {
           setLoading(false);
@@ -186,16 +187,14 @@ export default function TripWorkspacePage({
     if (!bundle?.trip.is_demo) return;
     setSwitchingPersona(true);
     try {
-      const res = await fetch('/api/demo/act-as', {
+      await apiRequest('/api/demo/act-as', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ trip_id: bundle.trip.id, member_id: memberId }),
+        body: { trip_id: bundle.trip.id, member_id: memberId },
+        fallbackError: 'Could not switch demo persona',
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Could not switch demo persona');
       await fetchBundle(true);
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Could not switch demo persona');
+      setErrorBanner(getErrorMessage(err, 'Could not switch demo persona'));
     } finally {
       setSwitchingPersona(false);
     }
@@ -213,7 +212,7 @@ export default function TripWorkspacePage({
       setCopiedCode(true);
       setTimeout(() => setCopiedCode(false), 1500);
     } catch {
-      // ignore
+      setErrorBanner('Could not copy join code to clipboard.');
     }
   };
 
